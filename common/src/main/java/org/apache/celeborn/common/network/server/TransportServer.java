@@ -30,6 +30,8 @@ import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
+import io.netty.util.concurrent.DefaultEventExecutorGroup;
+import io.netty.util.concurrent.EventExecutorGroup;
 import org.apache.commons.lang3.SystemUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -52,6 +54,7 @@ public class TransportServer implements Closeable {
   private ChannelFuture channelFuture;
   private AbstractSource source;
   private int port = -1;
+  private EventExecutorGroup handlerGroup;
 
   public TransportServer(
       TransportContext context,
@@ -82,6 +85,11 @@ public class TransportServer implements Closeable {
     return port;
   }
 
+  /** Returns the dedicated handler group, or null when message handling runs on the IO loops. */
+  public EventExecutorGroup getHandlerGroup() {
+    return handlerGroup;
+  }
+
   private void init(String hostToBind, int portToBind) {
 
     IOMode ioMode = IOMode.valueOf(conf.ioMode());
@@ -89,6 +97,16 @@ public class TransportServer implements Closeable {
         NettyUtils.createEventLoop(ioMode, 1, conf.getModuleName() + "-boss");
     EventLoopGroup workerGroup =
         NettyUtils.createEventLoop(ioMode, conf.serverThreads(), conf.getModuleName() + "-server");
+    if (conf.handlerEventLoopEnabled()) {
+      handlerGroup =
+          new DefaultEventExecutorGroup(
+              conf.handlerEventLoopThreads(),
+              NettyUtils.createThreadFactory(conf.getModuleName() + "-data-handler"));
+      logger.info(
+          "Enabled dedicated handler group for module {} with {} threads",
+          conf.getModuleName(),
+          conf.handlerEventLoopThreads());
+    }
 
     ByteBufAllocator allocator =
         NettyUtils.getByteBufAllocator(conf, source, true, conf.serverThreads());
@@ -140,7 +158,16 @@ public class TransportServer implements Closeable {
                   "Adding bootstrap to TransportServer {}.", bootstrap.getClass().getName());
               baseHandler = bootstrap.doBootstrap(ch, baseHandler);
             }
-            context.initializePipeline(ch, baseHandler, false);
+            TransportChannelHandler channelHandler =
+                context.initializePipeline(ch, baseHandler, false);
+            if (handlerGroup != null) {
+              ch.pipeline()
+                  .addBefore(
+                      handlerGroup,
+                      "handler",
+                      "pushDataHandler",
+                      new PushDataRequestHandler(channelHandler.getRequestHandler()));
+            }
           }
         });
   }
@@ -169,6 +196,14 @@ public class TransportServer implements Closeable {
       } else {
         bootstrap.config().childGroup().shutdownGracefully(0, 0, TimeUnit.SECONDS);
       }
+    }
+    if (handlerGroup != null) {
+      if (exitKind == CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN()) {
+        handlerGroup.shutdownGracefully();
+      } else {
+        handlerGroup.shutdownGracefully(0, 0, TimeUnit.SECONDS);
+      }
+      handlerGroup = null;
     }
     bootstrap = null;
   }

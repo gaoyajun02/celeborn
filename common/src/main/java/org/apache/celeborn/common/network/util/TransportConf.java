@@ -88,6 +88,25 @@ public class TransportConf {
     return celebornConf.networkIoClientThreads(module);
   }
 
+  /** Whether data-plane push handling is decoupled from the IO EventLoop of this server module. */
+  public boolean handlerEventLoopEnabled() {
+    if (TransportModuleConstants.PUSH_MODULE.equals(module)) {
+      return celebornConf.workerPushHandlerEventLoopEnabled();
+    } else if (TransportModuleConstants.REPLICATE_MODULE.equals(module)) {
+      return celebornConf.workerReplicateHandlerEventLoopEnabled();
+    }
+    return false;
+  }
+
+  /** Thread count of the dedicated handler group; falls back to the IO thread count when unset. */
+  public int handlerEventLoopThreads() {
+    int configured =
+        TransportModuleConstants.PUSH_MODULE.equals(module)
+            ? celebornConf.workerPushHandlerEventLoopThreads()
+            : celebornConf.workerReplicateHandlerEventLoopThreads();
+    return configured > 0 ? configured : serverThreads();
+  }
+
   /** * Whether to use conflict avoid EventExecutorChooser while creating transport client */
   public boolean conflictAvoidChooserEnable() {
     return celebornConf.networkIoConflictAvoidChooserEnable(module);

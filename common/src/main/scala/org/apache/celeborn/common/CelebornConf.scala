@@ -1499,6 +1499,11 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   def workerMemoryFileStorageReplicaEnabled: Boolean =
     get(WORKER_MEMORY_FILE_STORAGE_REPLICA_ENABLED)
   def workerPushDataMergeBufferEnabled: Boolean = get(WORKER_PUSH_DATA_MERGE_BUFFER_ENABLED)
+  def workerPushHandlerEventLoopEnabled: Boolean = get(WORKER_PUSH_HANDLER_EVENT_LOOP_ENABLED)
+  def workerPushHandlerEventLoopThreads: Int = get(WORKER_PUSH_HANDLER_EVENT_LOOP_THREADS)
+  def workerReplicateHandlerEventLoopEnabled: Boolean =
+    get(WORKER_REPLICATE_HANDLER_EVENT_LOOP_ENABLED)
+  def workerReplicateHandlerEventLoopThreads: Int = get(WORKER_REPLICATE_HANDLER_EVENT_LOOP_THREADS)
   def workerDirectMemoryRatioToMergeBuffer: Double = get(WORKER_DIRECT_MEMORY_RATIO_TO_MERGE_BUFFER)
 
   // //////////////////////////////////////////////////////
@@ -4508,6 +4513,47 @@ object CelebornConf extends Logging {
       .version("1.0.0")
       .booleanConf
       .createWithDefault(true)
+
+  val WORKER_PUSH_HANDLER_EVENT_LOOP_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.worker.push.handlerEventLoop.enabled")
+      .categories("worker")
+      .version("1.0.0")
+      .doc(
+        "When true, PushData and PushMergedData received by the worker push server are handled " +
+          "on a dedicated handler thread group instead of the Netty IO EventLoop, which keeps " +
+          "reading, decoding and control RPCs responsive while push handling is slow.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val WORKER_PUSH_HANDLER_EVENT_LOOP_THREADS: ConfigEntry[Int] =
+    buildConf("celeborn.worker.push.handlerEventLoop.threads")
+      .categories("worker")
+      .version("1.0.0")
+      .doc("Thread count of the dedicated push handler group when " +
+        "celeborn.worker.push.handlerEventLoop.enabled is true. Values <= 0 fall back to " +
+        "celeborn.push.io.serverThreads.")
+      .intConf
+      .createWithDefault(0)
+
+  val WORKER_REPLICATE_HANDLER_EVENT_LOOP_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.worker.replicate.handlerEventLoop.enabled")
+      .categories("worker")
+      .version("1.0.0")
+      .doc("When true, PushData and PushMergedData received by the worker replicate server are " +
+        "handled on a dedicated handler thread group instead of the Netty IO EventLoop, which " +
+        "keeps reading, decoding and control RPCs responsive while push handling is slow.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val WORKER_REPLICATE_HANDLER_EVENT_LOOP_THREADS: ConfigEntry[Int] =
+    buildConf("celeborn.worker.replicate.handlerEventLoop.threads")
+      .categories("worker")
+      .version("1.0.0")
+      .doc("Thread count of the dedicated replicate handler group when " +
+        "celeborn.worker.replicate.handlerEventLoop.enabled is true. Values <= 0 fall back to " +
+        "celeborn.replicate.io.serverThreads.")
+      .intConf
+      .createWithDefault(0)
 
   val WORKER_PUSH_DATA_MERGE_BUFFER_ENABLED: ConfigEntry[Boolean] =
     buildConf("celeborn.worker.pushdata.mergeBuffer.enabled")

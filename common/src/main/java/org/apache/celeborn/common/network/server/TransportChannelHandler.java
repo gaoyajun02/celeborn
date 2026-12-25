@@ -89,6 +89,10 @@ public class TransportChannelHandler extends ChannelInboundHandlerAdapter {
     return client;
   }
 
+  public TransportRequestHandler getRequestHandler() {
+    return requestHandler;
+  }
+
   @Override
   public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
     logger.warn(
