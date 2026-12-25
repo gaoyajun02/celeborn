@@ -941,6 +941,7 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   def metricsPrefix: String = get(METRICS_PREFIX)
   def metricsSlidingWindowSize: Int = get(METRICS_SLIDING_WINDOW_SIZE)
   def metricsCollectCriticalEnabled: Boolean = get(METRICS_COLLECT_CRITICAL_ENABLED)
+  def metricsNettyEventLoopEnabled: Boolean = get(METRICS_NETTY_EVENT_LOOP_ENABLED)
   def metricsCapacity: Int = get(METRICS_CAPACITY)
   def metricsExtraLabels: Map[String, String] =
     get(METRICS_EXTRA_LABELS).map(Utils.parseKeyValuePair).toMap
@@ -6233,6 +6234,17 @@ object CelebornConf extends Logging {
       .categories("metrics")
       .doc("It controls whether to collect metrics which may affect performance. When enable, Celeborn collects them.")
       .version("0.2.0")
+      .booleanConf
+      .createWithDefault(false)
+
+  val METRICS_NETTY_EVENT_LOOP_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.metrics.nettyEventLoop.enabled")
+      .categories("metrics")
+      .doc("It controls whether to register gauges for the saturation of Netty event loops " +
+        "(pending task depth per loop group). pendingTasks() takes the loop's internal lock " +
+        "at sampling time; sampling only happens at the metrics reporter cadence, so the cost " +
+        "is negligible, but it can be disabled for extremely hot loops.")
+      .version("0.5.0")
       .booleanConf
       .createWithDefault(false)
 

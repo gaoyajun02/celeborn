@@ -146,6 +146,15 @@ public class TransportClientFactory implements Closeable {
    *
    * <p>Concurrency: This method is safe to call from multiple threads.
    */
+  /**
+   * Returns the client worker (IO) event loop group that carries the outbound RPC write and the
+   * delivery of response callbacks. Exposed for event-loop saturation metrics of the client-side
+   * loops. Valid only after construction and before {@link #close()}.
+   */
+  public EventLoopGroup getWorkerGroup() {
+    return workerGroup;
+  }
+
   public TransportClient createClient(String remoteHost, int remotePort, int partitionId)
       throws IOException, InterruptedException {
     return retryCreateClient(remoteHost, remotePort, partitionId, TransportFrameDecoder::new);

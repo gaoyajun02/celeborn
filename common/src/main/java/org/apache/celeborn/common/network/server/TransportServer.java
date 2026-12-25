@@ -82,6 +82,20 @@ public class TransportServer implements Closeable {
     return port;
   }
 
+  /**
+   * Returns the worker (child) event loop group that carries the channel IO and the on-loop message
+   * handling (decode -> handler) for this server. Exposed for event-loop saturation metrics:
+   * pending task depth of these loops is the earliest application-level signal of a busy/slow
+   * handler stalling the port. Valid only after construction succeeded and before {@link
+   * #shutdown(int)}.
+   */
+  public EventLoopGroup getChildGroup() {
+    if (port == -1) {
+      throw new IllegalStateException("Server not initialized");
+    }
+    return bootstrap.config().childGroup();
+  }
+
   private void init(String hostToBind, int portToBind) {
 
     IOMode ioMode = IOMode.valueOf(conf.ioMode());

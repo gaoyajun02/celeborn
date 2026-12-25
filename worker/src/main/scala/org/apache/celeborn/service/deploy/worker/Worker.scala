@@ -37,7 +37,7 @@ import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.{DiskInfo, WorkerInfo, WorkerPartitionLocationInfo}
 import org.apache.celeborn.common.metrics.{MetricsSystem, WorkerStats}
-import org.apache.celeborn.common.metrics.source.{JVMCPUSource, JVMSource, ResourceConsumptionSource, Role, SystemMiscSource, ThreadPoolSource}
+import org.apache.celeborn.common.metrics.source.{JVMCPUSource, JVMSource, NettyEventLoopSource, ResourceConsumptionSource, Role, SystemMiscSource, ThreadPoolSource}
 import org.apache.celeborn.common.network.{CelebornRackResolver, TransportContext}
 import org.apache.celeborn.common.network.protocol.TransportMessagesHelper
 import org.apache.celeborn.common.network.sasl.SaslServerBootstrap
@@ -79,11 +79,13 @@ private[celeborn] class Worker(
   private val jvmSource = new JVMSource(conf, Role.WORKER)
   private val jvmCpuSource = new JVMCPUSource(conf, Role.WORKER)
   private val systemMiscSource = new SystemMiscSource(conf, Role.WORKER)
+  private val nettyEventLoopSource = NettyEventLoopSource(conf, Role.WORKER)
   metricsSystem.registerSource(workerSource)
   metricsSystem.registerSource(threadPoolSource)
   metricsSystem.registerSource(resourceConsumptionSource)
   metricsSystem.registerSource(jvmSource)
   metricsSystem.registerSource(jvmCpuSource)
+  metricsSystem.registerSource(nettyEventLoopSource)
   metricsSystem.registerSource(systemMiscSource)
 
   private val topAppResourceConsumptionCount = conf.metricsWorkerAppTopResourceConsumptionCount
@@ -313,6 +315,25 @@ private[celeborn] class Worker(
   assert(fetchPort > 0, "worker fetch bind port should be positive")
 
   private val replicatePort = replicateServer.getPort
+
+  // Netty event-loop saturation gauges: pending task depth of each server/client loop group.
+  // A slow on-loop handler (e.g. write path blocked on a lock or disk flush) occupies its single
+  // loop thread and queues later inbound requests behind it; the queue depth is the earliest
+  // application-level signal of a stalling port, earlier than socket receive-queue backlog.
+  if (conf.metricsNettyEventLoopEnabled) {
+    NettyEventLoopSource.registerSource(
+      TransportModuleConstants.PUSH_MODULE,
+      pushServer.getChildGroup())
+    NettyEventLoopSource.registerSource(
+      TransportModuleConstants.REPLICATE_MODULE,
+      replicateServer.getChildGroup())
+    NettyEventLoopSource.registerSource(
+      TransportModuleConstants.FETCH_MODULE,
+      fetchServer.getChildGroup())
+    NettyEventLoopSource.registerSource(
+      TransportModuleConstants.REPLICATE_MODULE + "-client",
+      replicateClientFactory.getWorkerGroup())
+  }
   assert(replicatePort > 0, "worker replica bind port should be positive")
 
   storageManager.updateDiskInfos()

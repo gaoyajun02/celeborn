@@ -41,6 +41,7 @@ import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.client.MasterClient
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{ReduceFileMeta, WorkerInfo}
+import org.apache.celeborn.common.metrics.source.{NettyEventLoopSource, Role}
 import org.apache.celeborn.common.protocol._
 import org.apache.celeborn.common.protocol.message.ControlMessages.{CheckForApplicationTimeOut, CommitFilesResponse, HeartbeatFromWorker, HeartbeatFromWorkerResponse, ReportWorkerDecommission, ReportWorkerUnavailable}
 import org.apache.celeborn.common.protocol.message.StatusCode
@@ -65,6 +66,23 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       worker.rpcEnv.shutdown()
       worker.stop(CelebornExitKind.EXIT_IMMEDIATELY)
       worker = null
+    }
+  }
+
+  test("register event loop gauges for all worker groups when the switch is enabled") {
+    val tmpFile =
+      Files.createTempDirectory(Paths.get("/tmp"), "celeborn" + System.currentTimeMillis())
+    conf.set(CelebornConf.WORKER_STORAGE_DIRS.key, tmpFile.toString)
+    conf.set(CelebornConf.METRICS_NETTY_EVENT_LOOP_ENABLED.key, "true")
+    worker = new Worker(conf, workerArgs)
+
+    val source = NettyEventLoopSource(conf, Role.WORKER)
+    Seq(
+      TransportModuleConstants.PUSH_MODULE,
+      TransportModuleConstants.REPLICATE_MODULE,
+      TransportModuleConstants.FETCH_MODULE,
+      TransportModuleConstants.REPLICATE_MODULE + "-client").foreach { group =>
+      assert(source.gaugeExists("event_loop_count", Map("eventLoopGroup" -> group)))
     }
   }
 
