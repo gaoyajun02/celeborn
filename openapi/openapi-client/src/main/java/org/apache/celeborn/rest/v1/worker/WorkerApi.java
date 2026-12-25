@@ -187,7 +187,7 @@ public class WorkerApi extends BaseApi {
   /**
    * 
    * Send an event to this worker to trigger a state transition. Legal event types are &#39;DECOMMISSIONTHENIDLE&#39; and &#39;RECOMMISSION&#39;. 
-   * @param workerEventRequest  (optional)
+   * @param workerEventRequest  (required)
    * @return HandleResponse
    * @throws ApiException if fails to make API call
    */
@@ -199,13 +199,18 @@ public class WorkerApi extends BaseApi {
   /**
    * 
    * Send an event to this worker to trigger a state transition. Legal event types are &#39;DECOMMISSIONTHENIDLE&#39; and &#39;RECOMMISSION&#39;. 
-   * @param workerEventRequest  (optional)
+   * @param workerEventRequest  (required)
    * @param additionalHeaders additionalHeaders for this call
    * @return HandleResponse
    * @throws ApiException if fails to make API call
    */
   public HandleResponse workerEvent(WorkerEventRequest workerEventRequest, Map<String, String> additionalHeaders) throws ApiException {
     Object localVarPostBody = workerEventRequest;
+    
+    // verify the required parameter 'workerEventRequest' is set
+    if (workerEventRequest == null) {
+      throw new ApiException(400, "Missing the required parameter 'workerEventRequest' when calling workerEvent");
+    }
     
     // create path and map variables
     String localVarPath = "/api/v1/workers/events";
