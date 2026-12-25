@@ -18,7 +18,6 @@
 package org.apache.celeborn.service.deploy.worker.storage
 
 import java.io.{ByteArrayInputStream, Closeable, IOException}
-import java.nio.channels.FileChannel
 
 import io.netty.buffer.{ByteBufUtil, CompositeByteBuf}
 import org.apache.hadoop.fs.{FSDataOutputStream, Path}
@@ -51,29 +50,30 @@ abstract private[worker] class FlushTask(
 
 private[worker] class LocalFlushTask(
     buffer: CompositeByteBuf,
-    fileChannel: FileChannel,
+    writer: LocalTierWriter,
     notifier: FlushNotifier,
     keepBuffer: Boolean,
     source: AbstractSource,
     gatherApiEnabled: Boolean) extends FlushTask(buffer, notifier, keepBuffer, source) {
   override def flush(copyBytes: Array[Byte]): Unit = {
-    val readableBytes = buffer.readableBytes()
-    val buffers = buffer.nioBuffers()
-    if (gatherApiEnabled) {
+    writer.writeToChannel { fileChannel =>
       val readableBytes = buffer.readableBytes()
-      var written = 0L
-      do {
-        written = fileChannel.write(buffers) + written
-      } while (written != readableBytes)
-    } else {
-      for (buffer <- buffers) {
-        while (buffer.hasRemaining) {
-          fileChannel.write(buffer)
+      val buffers = buffer.nioBuffers()
+      if (gatherApiEnabled) {
+        var written = 0L
+        do {
+          written = fileChannel.write(buffers) + written
+        } while (written != readableBytes)
+      } else {
+        for (buffer <- buffers) {
+          while (buffer.hasRemaining) {
+            fileChannel.write(buffer)
+          }
         }
       }
+      source.incCounter(WorkerSource.LOCAL_FLUSH_COUNT)
+      source.incCounter(WorkerSource.LOCAL_FLUSH_SIZE, readableBytes)
     }
-    source.incCounter(WorkerSource.LOCAL_FLUSH_COUNT)
-    source.incCounter(WorkerSource.LOCAL_FLUSH_SIZE, readableBytes)
     // TODO: force flush file channel in scenarios where the upstream task writes and the downstream task reads simultaneously, such as flink hybrid shuffle.
   }
 }
@@ -83,16 +83,20 @@ abstract private[worker] class DfsFlushTask(
     notifier: FlushNotifier,
     keepBuffer: Boolean,
     source: AbstractSource) extends FlushTask(buffer, notifier, keepBuffer, source) with Logging {
+  // Closing an HDFS append stream persists the data, so a close failure must fail the flush.
   def flush(stream: Closeable)(block: => Unit): Unit = {
     try {
       block
-    } finally {
-      try {
-        stream.close()
-      } catch {
-        case e: IOException => logWarning("Close flush dfs stream failed.", e)
-      }
+    } catch {
+      case t: Throwable =>
+        try {
+          stream.close()
+        } catch {
+          case e: IOException => t.addSuppressed(e)
+        }
+        throw t
     }
+    stream.close()
   }
 }
 

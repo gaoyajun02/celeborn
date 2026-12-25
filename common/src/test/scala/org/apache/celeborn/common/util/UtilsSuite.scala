@@ -17,9 +17,12 @@
 
 package org.apache.celeborn.common.util
 
+import java.io.Closeable
 import java.util
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
 
+import org.roaringbitmap.RoaringBitmap
 import org.scalatest.matchers.must.Matchers.contain
 import org.scalatest.matchers.should.Matchers.convertToAnyShouldWrapper
 
@@ -27,13 +30,72 @@ import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.client.{MasterEndpointResolver, StaticMasterEndpointResolver}
 import org.apache.celeborn.common.exception.CelebornException
-import org.apache.celeborn.common.identity.DefaultIdentityProvider
+import org.apache.celeborn.common.identity.{DefaultIdentityProvider, UserIdentifier}
+import org.apache.celeborn.common.meta.WorkerInfo
+import org.apache.celeborn.common.metrics.{ClientMetric, MetricType}
 import org.apache.celeborn.common.network.protocol.SerdeVersion
-import org.apache.celeborn.common.protocol.{PartitionLocation, PbReviseLostShuffles, PbReviseLostShufflesResponse, TransportModuleConstants}
-import org.apache.celeborn.common.protocol.message.ControlMessages.{GetReducerFileGroupResponse, MapperEnd, ReviseLostShuffles, ReviseLostShufflesResponse}
+import org.apache.celeborn.common.protocol.{PartitionLocation, PbRegisterApplicationRequest, PbRequestWorkers, PbRequestWorkersResponse, PbReviseLostShuffles, PbReviseLostShufflesResponse, StorageInfo, TransportModuleConstants}
+import org.apache.celeborn.common.protocol.message.ControlMessages.{CommitFilesResponse, GetReducerFileGroupResponse, HeartbeatFromApplication, MapperEnd, MapperMetrics, ReviseLostShuffles, ReviseLostShufflesResponse}
 import org.apache.celeborn.common.protocol.message.StatusCode
 
 class UtilsSuite extends CelebornFunSuite {
+
+  test("RPC application identifiers are checked even when authentication is disabled") {
+    val endpoint = new org.apache.celeborn.common.rpc.RpcEndpoint {
+      override val rpcEnv: org.apache.celeborn.common.rpc.RpcEnv = null
+    }
+    val client =
+      org.mockito.Mockito.mock(classOf[org.apache.celeborn.common.network.client.TransportClient])
+    org.mockito.Mockito.when(client.getClientId).thenReturn(null)
+    val context = new org.apache.celeborn.common.rpc.netty.RemoteNettyRpcCallContext(
+      org.mockito.Mockito.mock(classOf[org.apache.celeborn.common.rpc.netty.NettyRpcEnv]),
+      org.mockito.Mockito.mock(
+        classOf[org.apache.celeborn.common.network.client.RpcResponseCallback]),
+      org.apache.celeborn.common.rpc.RpcAddress("localhost", 1234),
+      client)
+    endpoint.checkAuth(context, "application_123_0001")
+    Seq("", "..", "../outside", "file:outside").foreach { appId =>
+      intercept[IllegalArgumentException] {
+        endpoint.checkAuth(context, appId)
+      }
+    }
+  }
+
+  test("application identifiers must be single directory names") {
+    Seq("application_123_0001", "app-1", "app.v2", "app..v2", "作业-1").foreach {
+      Utils.validateApplicationId
+    }
+    Seq(
+      null,
+      "",
+      ".",
+      "..",
+      "../outside",
+      "/absolute",
+      "app/child",
+      "app\\child",
+      "file:outside",
+      "app\u0000id",
+      "app\nid",
+      "app\n",
+      "app\r\n").foreach { appId =>
+      intercept[IllegalArgumentException] {
+        Utils.validateApplicationId(appId)
+      }
+    }
+  }
+
+  test("application identifiers retain their Unicode characters in registration messages") {
+    val pair = Character.toChars(0x1F642)
+    val id = "app-" + new String(pair)
+    Utils.validateApplicationId(id)
+    val request = PbRegisterApplicationRequest.newBuilder().setId(id).build()
+    assert(PbRegisterApplicationRequest.parseFrom(request.toByteArray).getId == id)
+
+    Seq("app-" + pair(0), "app-" + pair(1), "a" + pair(0) + "b").foreach { malformed =>
+      intercept[IllegalArgumentException](Utils.validateApplicationId(malformed))
+    }
+  }
 
   test("stringToSeq") {
     val seq1 = Seq("asd", "bcd", "def")
@@ -138,6 +200,27 @@ class UtilsSuite extends CelebornFunSuite {
     assert((1, 1).equals(Utils.splitPartitionLocationUniqueId("1-1")))
   }
 
+  test("splitShuffleKey") {
+    // plain appId without '-'
+    assert(("app0", 1).equals(Utils.splitShuffleKey("app0-1")))
+    // applicationId containing '-' (e.g. Spark application_<timestamp>_<id>)
+    assert(("application_1690000000000_0001", 7)
+      .equals(Utils.splitShuffleKey("application_1690000000000_0001-7")))
+    // round-trip with makeShuffleKey
+    val key = Utils.makeShuffleKey("application_1690000000000_0001", 42)
+    assert(("application_1690000000000_0001", 42).equals(Utils.splitShuffleKey(key)))
+  }
+
+  test("splitPartitionLocationUniqueId multiple segments") {
+    // partitionId is an Int and never contains '-'; only the trailing epoch is sliced off.
+    assert((123, 5).equals(Utils.splitPartitionLocationUniqueId("123-5")))
+  }
+
+  test("splitAttemptKey") {
+    assert((0, 0).equals(Utils.splitAttemptKey("0-0")))
+    assert((12, 34).equals(Utils.splitAttemptKey("12-34")))
+  }
+
   test("bytesToInt") {
     assert(1229202015 == Utils.bytesToInt(Array(73.toByte, 68.toByte, 34.toByte, 95.toByte)))
 
@@ -160,7 +243,8 @@ class UtilsSuite extends CelebornFunSuite {
         1,
         Array.emptyIntArray,
         Array.emptyLongArray,
-        SerdeVersion.V1)
+        SerdeVersion.V1,
+        MapperMetrics(123456L, 789L))
     val mapperEndTrans =
       Utils.fromTransportMessage(Utils.toTransportMessage(mapperEnd)).asInstanceOf[MapperEnd]
     assert(mapperEnd.shuffleId == mapperEndTrans.shuffleId)
@@ -170,8 +254,37 @@ class UtilsSuite extends CelebornFunSuite {
     assert(mapperEnd.partitionId == mapperEndTrans.partitionId)
     assert(mapperEnd.failedBatchSet == mapperEndTrans.failedBatchSet)
     assert(mapperEnd.numPartitions == mapperEndTrans.numPartitions)
+    assert(mapperEnd.metrics == mapperEndTrans.metrics)
     mapperEnd.crc32PerPartition.array should contain theSameElementsInOrderAs mapperEndTrans.crc32PerPartition
     mapperEnd.bytesWrittenPerPartition.array should contain theSameElementsInOrderAs mapperEndTrans.bytesWrittenPerPartition
+  }
+
+  test("PbRequestWorkers messages convert with TransportMessage") {
+    val excludedWorker = new WorkerInfo("host1", 1001, 1002, 1003, 1004)
+    val request = PbRequestWorkers.newBuilder()
+      .setApplicationId("app-1")
+      .setUserIdentifier(
+        PbSerDeUtils.toPbUserIdentifier(new UserIdentifier("tenant", "user")))
+      .setMaxWorkers(10)
+      .setTagsExpr("tag-a,tag-b")
+      .setShouldReplicate(true)
+      .setAvailableStorageTypes(StorageInfo.LOCAL_DISK_MASK)
+      .addExcludedWorkerSet(PbSerDeUtils.toPbWorkerInfo(excludedWorker, true, true))
+      .build()
+    val convertedRequest =
+      Utils.fromTransportMessage(Utils.toTransportMessage(request)).asInstanceOf[PbRequestWorkers]
+    assert(convertedRequest == request)
+
+    val response = PbRequestWorkersResponse.newBuilder()
+      .setStatus(StatusCode.SUCCESS.getValue)
+      .addWorkers(PbSerDeUtils.toPbWorkerInfo(excludedWorker, true, true).toBuilder
+        .setNetworkLocation("/rack-1")
+        .build())
+      .build()
+    val convertedResponse =
+      Utils.fromTransportMessage(Utils.toTransportMessage(response))
+        .asInstanceOf[PbRequestWorkersResponse]
+    assert(convertedResponse == response)
   }
 
   test("ReviseLostShuffles class convert with pb") {
@@ -205,6 +318,17 @@ class UtilsSuite extends CelebornFunSuite {
     assert(true == Utils.isHdfsPath(juicePath))
     assert(true == Utils.isHdfsPath(sortedJuicePath))
     assert(true == Utils.isHdfsPath(indexJuicePath))
+
+    val abfssPath = "abfss://container@account.dfs.core.windows.net/celeborn/xx-xx/x-x-x"
+    val sortedAbfssPath = abfssPath + ".sorted"
+    val indexAbfssPath = abfssPath + ".index"
+    val abfsPath = "abfs://container@account.dfs.core.windows.net/celeborn/x-x-x"
+    assert(true == Utils.isHdfsPath(abfssPath))
+    assert(true == Utils.isHdfsPath(sortedAbfssPath))
+    assert(true == Utils.isHdfsPath(indexAbfssPath))
+    assert(true == Utils.isHdfsPath(abfsPath))
+    assert(false == Utils.isS3Path(abfssPath))
+    assert(false == Utils.isOssPath(abfssPath))
 
     val ossPath = "oss://xxxx/xx-xx/x-x-x"
     val sortedOssPath = "oss://xxxx/xx-xx/x-x-x.sorted"
@@ -259,6 +383,62 @@ class UtilsSuite extends CelebornFunSuite {
     assert(set.size == 0)
   }
 
+  test("CommitFilesResponse with empty map-id bitmap survives transport round-trip") {
+    // An empty RoaringBitmap serializes to ByteString.EMPTY and deserializes back to null,
+    // which used to NPE when merged into the ConcurrentHashMap in CommitHandler.processResponse.
+    val committedMapIdBitMap = new util.HashMap[String, RoaringBitmap]()
+    committedMapIdBitMap.put("0-0", new RoaringBitmap())
+    val nonEmpty = RoaringBitmap.bitmapOf(1, 2, 3)
+    committedMapIdBitMap.put("0-1", nonEmpty)
+
+    val response = CommitFilesResponse(
+      StatusCode.SUCCESS,
+      Collections.emptyList[String](),
+      Collections.emptyList[String](),
+      Collections.emptyList[String](),
+      Collections.emptyList[String](),
+      committedMapIdBitMap = committedMapIdBitMap)
+    val responseTrans = Utils.fromTransportMessage(Utils.toTransportMessage(response))
+      .asInstanceOf[CommitFilesResponse]
+
+    assert(!responseTrans.committedMapIdBitMap.containsValue(null))
+    assert(!responseTrans.committedMapIdBitMap.containsKey("0-0"))
+    assert(responseTrans.committedMapIdBitMap.get("0-1") == nonEmpty)
+
+    val concurrent = JavaUtils.newConcurrentHashMap[String, RoaringBitmap]()
+    concurrent.putAll(responseTrans.committedMapIdBitMap)
+    assert(concurrent.size() == 1)
+  }
+
+  test("HeartbeatFromApplication carries client metrics through pb serde") {
+    val clientMetrics = new util.HashMap[String, ClientMetric]()
+    clientMetrics.put("ClientExcludedWorkerCount", ClientMetric(2L, MetricType.Gauge))
+    clientMetrics.put("ClientReviveCount", ClientMetric(17L, MetricType.Counter))
+
+    val metricLabels = new util.HashMap[String, String]()
+    metricLabels.put("env", "prod")
+    metricLabels.put("team", "data-eng")
+
+    val heartbeat = HeartbeatFromApplication(
+      "app-1",
+      100L,
+      10L,
+      3L,
+      1L,
+      new util.HashMap[String, java.lang.Long](),
+      new util.HashMap[String, java.lang.Long](),
+      new util.ArrayList(),
+      shouldResponse = true,
+      clientMetrics = clientMetrics,
+      metricLabels = metricLabels)
+
+    val heartbeatTrans = Utils.fromTransportMessage(Utils.toTransportMessage(heartbeat))
+      .asInstanceOf[HeartbeatFromApplication]
+
+    assert(heartbeatTrans.clientMetrics == clientMetrics)
+    assert(heartbeatTrans.metricLabels == metricLabels)
+  }
+
   test("validate number of client/server netty threads") {
     val celebornConf = new CelebornConf()
     celebornConf.set("celeborn.io.maxDefaultNettyThreads", "100")
@@ -303,5 +483,36 @@ class UtilsSuite extends CelebornFunSuite {
       celebornConf.identityProviderClass,
       celebornConf)
     assert(testInstance.isInstanceOf[DefaultIdentityProvider])
+  }
+
+  test("tryWithResources should evaluate the resource expression once and close the resource given to the function") {
+    val evaluations = new AtomicInteger(0)
+
+    class Resource extends Closeable {
+      var closed: Boolean = false
+      override def close(): Unit = closed = true
+    }
+
+    val received = Utils.tryWithResources {
+      evaluations.incrementAndGet()
+      new Resource
+    }(res => res)
+
+    assert(evaluations.get() == 1)
+    assert(received.closed)
+
+    var thrownReceived: Resource = null
+    intercept[RuntimeException] {
+      Utils.tryWithResources {
+        evaluations.incrementAndGet()
+        new Resource
+      } { res =>
+        thrownReceived = res
+        throw new RuntimeException("func failed")
+      }
+    }
+    assert(evaluations.get() == 2)
+    assert(thrownReceived.closed)
+    assert(thrownReceived ne received)
   }
 }

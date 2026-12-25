@@ -50,6 +50,8 @@ object MasterSource {
 
   val EXCLUDED_WORKER_COUNT = "ExcludedWorkerCount"
 
+  val MANUALLY_EXCLUDED_WORKER_COUNT = "ManuallyExcludedWorkerCount"
+
   val SHUTDOWN_WORKER_COUNT = "ShutdownWorkerCount"
 
   val AVAILABLE_WORKER_COUNT = "AvailableWorkerCount"
@@ -78,6 +80,7 @@ object MasterSource {
   val REQUEST_SLOTS_FAILED_COUNT = "RequestSlotsFailed"
 
   val RATIS_APPLY_COMPLETED_INDEX = "RatisApplyCompletedIndex"
+  val RATIS_APPLY_LAG = "RatisApplyLag"
 
   // Capacity
   val DEVICE_CELEBORN_FREE_CAPACITY = "DeviceCelebornFreeBytes"

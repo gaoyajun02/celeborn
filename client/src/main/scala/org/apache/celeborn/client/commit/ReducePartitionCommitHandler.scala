@@ -25,11 +25,12 @@ import java.util.function
 import scala.collection.JavaConverters._
 import scala.collection.mutable
 
+import com.google.common.annotations.VisibleForTesting
 import com.google.common.base.Preconditions.checkState
 import com.google.common.cache.{Cache, CacheBuilder}
 import com.google.common.collect.Sets
 
-import org.apache.celeborn.client.{ClientUtils, LifecycleManager, ShuffleCommittedInfo, WorkerStatusTracker}
+import org.apache.celeborn.client.{CelebornClientSource, ClientUtils, LifecycleManager, ShuffleCommittedInfo, WorkerStatusTracker}
 import org.apache.celeborn.client.CommitManager.CommittedPartitionInfo
 import org.apache.celeborn.client.LifecycleManager.{ShuffleAllocatedWorkers, ShuffleFailedWorkers}
 import org.apache.celeborn.common.{CelebornConf, CommitMetadata}
@@ -37,6 +38,7 @@ import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.ShufflePartitionLocationInfo
 import org.apache.celeborn.common.network.protocol.SerdeVersion
 import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionType, PbGetStageEndResponse}
+import org.apache.celeborn.common.protocol.message.ControlMessages
 import org.apache.celeborn.common.protocol.message.ControlMessages.GetReducerFileGroupResponse
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.rpc.RpcCallContext
@@ -68,6 +70,9 @@ class ReducePartitionCommitHandler(
     sharedRpcPool,
     commitRetryScheduler)
   with Logging {
+
+  override protected def onCommitFilesFailure(): Unit =
+    lifecycleManager.incClientCounter(CelebornClientSource.COMMIT_FILES_FAILURE_COUNT)
 
   class MultiSerdeVersionRpcContext(val ctx: RpcCallContext, val serdeVersion: SerdeVersion) {}
 
@@ -140,11 +145,14 @@ class ReducePartitionCommitHandler(
     stageEndShuffleSet.contains(shuffleId)
   }
 
+  override private[client] def isFinalCommitDataLost(shuffleId: Int): Boolean =
+    dataLostShuffleSet.contains(shuffleId)
+
   override def isStageDataLost(shuffleId: Int): Boolean = {
     if (mockShuffleLost) {
       mockShuffleLostShuffle == shuffleId
     } else {
-      dataLostShuffleSet.contains(shuffleId) || isStageDataLostInUnknownWorker(shuffleId)
+      isFinalCommitDataLost(shuffleId) || isStageDataLostInUnknownWorker(shuffleId)
     }
   }
 
@@ -152,11 +160,11 @@ class ReducePartitionCommitHandler(
     if (conf.clientShuffleDataLostOnUnknownWorkerEnabled && !conf.clientPushReplicateEnabled) {
       val allocatedWorkers = shuffleAllocatedWorkers.get(shuffleId)
       if (allocatedWorkers != null) {
-        return workerStatusTracker.excludedWorkers.asScala.collect {
-          case (workerId, (status, _))
-              if status == StatusCode.WORKER_UNKNOWN && allocatedWorkers.contains(workerId) =>
-            workerId
-        }.nonEmpty
+        return workerStatusTracker.excludedWorkers.asScala.exists {
+          case (workerId, (status, _)) =>
+            status == StatusCode.WORKER_UNKNOWN &&
+              allocatedWorkers.containsKey(workerId.toUniqueId)
+        }
       }
     }
     false
@@ -196,47 +204,62 @@ class ReducePartitionCommitHandler(
   override def tryFinalCommit(
       shuffleId: Int,
       recordWorkerFailure: ShuffleFailedWorkers => Unit): Boolean = {
-    if (isStageEnd(shuffleId)) {
-      logInfo(s"[handleStageEnd] Shuffle $shuffleId already ended!")
+    // Claim the shuffle before checking completion so a racing commit cannot finish
+    // and clear its in-process marker between the check and the claim.
+    if (!inProcessStageEndShuffleSet.add(shuffleId)) {
+      logWarning(s"[handleStageEnd] Shuffle $shuffleId is in process!")
       return false
-    } else {
-      inProcessStageEndShuffleSet.synchronized {
-        if (inProcessStageEndShuffleSet.contains(shuffleId)) {
-          logWarning(s"[handleStageEnd] Shuffle $shuffleId is in process!")
-          return false
-        } else {
-          inProcessStageEndShuffleSet.add(shuffleId)
-        }
-      }
     }
 
-    // ask allLocations workers holding partitions to commit files
-    val allocatedWorkers = shuffleAllocatedWorkers.get(shuffleId)
-    val (dataLost, commitFailedWorkers) = handleFinalCommitFiles(shuffleId, allocatedWorkers)
-    recordWorkerFailure(commitFailedWorkers)
-    // reply
-    if (!dataLost) {
-      logInfo(s"Succeed to handle stageEnd for $shuffleId.")
-      // record in stageEndShuffleSet
-      setStageEnd(shuffleId)
-    } else {
-      logError(s"Failed to handle stageEnd for $shuffleId, lost file!")
-      dataLostShuffleSet.add(shuffleId)
-      // record in stageEndShuffleSet
-      setStageEnd(shuffleId)
+    try {
+      if (isStageEnd(shuffleId)) {
+        logInfo(s"[handleStageEnd] Shuffle $shuffleId already ended!")
+        return false
+      }
+
+      // ask allLocations workers holding partitions to commit files
+      val allocatedWorkers = shuffleAllocatedWorkers.get(shuffleId)
+      val shuffleCommittedInfo = committedPartitionInfo.get(shuffleId)
+      val (dataLost, commitResult, commitFilesTimeMs) =
+        handleFinalCommitFiles(shuffleId, allocatedWorkers, shuffleCommittedInfo)
+      recordWorkerFailure(commitResult.commitFilesFailedWorkers)
+      if (!dataLost) {
+        logInfo(s"Succeed to handle stageEnd for $shuffleId.")
+      } else {
+        logError(s"Failed to handle stageEnd for $shuffleId, lost file!")
+        if (dataLostShuffleSet.add(shuffleId) && lifecycleManager != null) {
+          lifecycleManager.incClientCounter(CelebornClientSource.SHUFFLE_DATA_LOST_COUNT)
+        }
+      }
+
+      // setStageEnd marks the shuffle complete before replying to waiting reducers.
+      // Finalize both the commit and fetch status even if a reply throws.
+      try {
+        setStageEnd(shuffleId)
+      } finally {
+        lifecycleManager.onShuffleCommitted(
+          shuffleId,
+          commitFilesTimeMs,
+          shuffleCommittedInfo,
+          commitResult.primaryPartitionLocationMap.values(),
+          dataLost)
+      }
+      true
+    } finally {
+      // Clear the in-process marker even if the commit threw, so stage-end can be retried
+      // instead of parking every GetReducerFileGroup until the RPC timeout.
+      inProcessStageEndShuffleSet.remove(shuffleId)
     }
-    inProcessStageEndShuffleSet.remove(shuffleId)
-    true
   }
 
   private def handleFinalCommitFiles(
       shuffleId: Int,
-      allocatedWorkers: util.Map[String, ShufflePartitionLocationInfo])
-      : (Boolean, ShuffleFailedWorkers) = {
-    val shuffleCommittedInfo = committedPartitionInfo.get(shuffleId)
-
+      allocatedWorkers: util.Map[String, ShufflePartitionLocationInfo],
+      shuffleCommittedInfo: ShuffleCommittedInfo): (Boolean, CommitResult, Long) = {
     // commit files
+    val commitFilesStart = System.nanoTime()
     val parallelCommitResult = parallelCommitFiles(shuffleId, allocatedWorkers, None)
+    val commitFilesTimeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - commitFilesStart)
 
     // check all inflight request complete
     waitInflightRequestComplete(shuffleCommittedInfo)
@@ -249,16 +272,17 @@ class ReducePartitionCommitHandler(
 
     // collect result
     if (!dataLost) {
-      collectResult(
+      collectResultAndReleaseHdfsReplicas(
         shuffleId,
         shuffleCommittedInfo,
         getPartitionUniqueIds(shuffleCommittedInfo.committedPrimaryIds),
         getPartitionUniqueIds(shuffleCommittedInfo.committedReplicaIds),
-        parallelCommitResult.primaryPartitionLocationMap,
-        parallelCommitResult.replicaPartitionLocationMap)
+        parallelCommitResult,
+        allocatedWorkers,
+        lifecycleManager.releaseReplicaSlotsAsync(shuffleId, _))
     }
 
-    (dataLost, parallelCommitResult.commitFilesFailedWorkers)
+    (dataLost, parallelCommitResult, commitFilesTimeMs)
   }
 
   override def getUnhandledPartitionLocations(
@@ -298,6 +322,11 @@ class ReducePartitionCommitHandler(
     shuffleMapperAttempts.get(shuffleId)
   }
 
+  @VisibleForTesting
+  private[commit] def getReducerCommitMetadata(shuffleId: Int): Array[CommitMetadata] = {
+    commitMetadataForReducer.get(shuffleId)
+  }
+
   override def areAllMapperAttemptsFinished(shuffleId: Int): Boolean = {
     val attempts = shuffleMapperAttempts.get(shuffleId)
     if (null != attempts) {
@@ -333,6 +362,23 @@ class ReducePartitionCommitHandler(
 
       val attempts = shuffleMapperAttempts.get(shuffleId)
       if (attempts(mapId) < 0) {
+        // Aggregate metadata under the shuffle lock before publishing mapper completion.
+        // Otherwise another MapperEnd can finish the stage or acknowledge a duplicate
+        // while this mapper's integrity metadata is still incomplete.
+        if (shuffleIntegrityCheckEnabled) {
+          val commitMetadataArray = commitMetadataForReducer.get(shuffleId)
+          checkState(
+            commitMetadataArray != null,
+            "commitMetadataArray can only be null if shuffleId %s is not registered!",
+            shuffleId)
+          for (i <- 0 until numPartitions) {
+            if (bytesWrittenPerPartition(i) != 0) {
+              commitMetadataArray(i).addCommitData(
+                crc32PerPartition(i),
+                bytesWrittenPerPartition(i))
+            }
+          }
+        }
         attempts(mapId) = attemptId
         // increment completed mappers
         val completedMappers =
@@ -354,20 +400,6 @@ class ReducePartitionCommitHandler(
       } else {
         // Mapper with another attemptId finished, skip this request
         (false, false)
-      }
-    }
-    if (shuffleIntegrityCheckEnabled && mapperAttemptFinishedSuccess) {
-      val commitMetadataArray = commitMetadataForReducer.get(shuffleId)
-      checkState(
-        commitMetadataArray != null,
-        "commitMetadataArray can only be null if shuffleId %s is not registered!",
-        shuffleId)
-      for (i <- 0 until numPartitions) {
-        if (bytesWrittenPerPartition(i) != 0) {
-          commitMetadataArray(i).addCommitData(
-            crc32PerPartition(i),
-            bytesWrittenPerPartition(i))
-        }
       }
     }
     if (!mapperAttemptFinishedSuccess) {
@@ -463,7 +495,28 @@ class ReducePartitionCommitHandler(
       context: RpcCallContext,
       shuffleId: Int,
       serdeVersion: SerdeVersion): Unit = {
-    if (isStageDataLost(shuffleId)) {
+    val info =
+      if (lifecycleManager.hasShuffleMappingListener) committedPartitionInfo.get(shuffleId)
+      else null
+    if (info == null) {
+      sendReducerFileGroupResponse(context, shuffleId, serdeVersion, isStageDataLost(shuffleId))
+    } else {
+      val (sequence, dataLost) = info.synchronized {
+        val dataLost = isStageDataLost(shuffleId)
+        info.reducerResponseSequence += 1
+        (info.reducerResponseSequence, dataLost)
+      }
+      sendReducerFileGroupResponse(context, shuffleId, serdeVersion, dataLost)
+      lifecycleManager.reportReducerFileGroupResponse(shuffleId, info, sequence, dataLost)
+    }
+  }
+
+  private def sendReducerFileGroupResponse(
+      context: RpcCallContext,
+      shuffleId: Int,
+      serdeVersion: SerdeVersion,
+      dataLost: Boolean): Unit = {
+    if (dataLost) {
       context.reply(
         GetReducerFileGroupResponse(
           StatusCode.SHUFFLE_DATA_LOST,
@@ -486,10 +539,23 @@ class ReducePartitionCommitHandler(
 
         context.reply(response)
       } else {
+        val nettyEnv = context.asInstanceOf[RemoteNettyRpcCallContext].nettyEnv
         val cachedMsg = getReducerFileGroupRpcCache.get(
           shuffleId,
           new Callable[ByteBuffer]() {
             override def call(): ByteBuffer = {
+              // Reuse a live broadcast before building anything
+              reusableBroadcast(shuffleId) match {
+                case Some(broadcastBytes) =>
+                  logInfo(s"Shuffle $shuffleId reuses the live GetReducerFileGroupResponse" +
+                    s" broadcast of ${broadcastBytes.length} bytes.")
+                  return nettyEnv.serialize(GetReducerFileGroupResponse(
+                    StatusCode.SUCCESS,
+                    broadcast = broadcastBytes,
+                    serdeVersion = serdeVersion))
+                case None =>
+              }
+
               val returnedMsg = GetReducerFileGroupResponse(
                 StatusCode.SUCCESS,
                 reducerFileGroupsMap.getOrDefault(shuffleId, JavaUtils.newConcurrentHashMap()),
@@ -500,32 +566,39 @@ class ReducePartitionCommitHandler(
                     new util.HashMap[String, LocationPushFailedBatches]()),
                 serdeVersion = serdeVersion)
 
-              val serializedMsg =
-                context.asInstanceOf[RemoteNettyRpcCallContext].nettyEnv.serialize(returnedMsg)
-              logInfo(
-                s"Shuffle $shuffleId GetReducerFileGroupResponse size " + serializedMsg.capacity())
+              // Size the payload that is sent, not a throwaway serialization of the response.
+              val transportMsg = ControlMessages.toTransportMessage(returnedMsg)
+              val responseSize = transportMsg.getPayload.length
+              logInfo(s"Shuffle $shuffleId GetReducerFileGroupResponse size $responseSize")
 
               if (getReducerFileGroupResponseBroadcastEnabled &&
-                serializedMsg.capacity() >= getReducerFileGroupResponseBroadcastMiniSize) {
+                responseSize >= getReducerFileGroupResponseBroadcastMiniSize) {
                 val broadcastMsg = broadcastGetReducerFileGroup(shuffleId, returnedMsg)
-                if (broadcastMsg != returnedMsg) {
-                  val serializedBroadcastMsg =
-                    context.asInstanceOf[RemoteNettyRpcCallContext].nettyEnv.serialize(broadcastMsg)
+                if (broadcastMsg ne returnedMsg) {
+                  val serializedBroadcastMsg = nettyEnv.serialize(broadcastMsg)
                   logInfo(s"Shuffle $shuffleId GetReducerFileGroupResponse size" +
-                    s" ${serializedMsg.capacity()} reached the broadcast threshold" +
+                    s" $responseSize reached the broadcast threshold" +
                     s" $getReducerFileGroupResponseBroadcastMiniSize," +
                     s" the broadcast response size is ${serializedBroadcastMsg.capacity()}.")
                   serializedBroadcastMsg
                 } else {
-                  serializedMsg
+                  nettyEnv.serialize(transportMsg)
                 }
               } else {
-                serializedMsg
+                nettyEnv.serialize(transportMsg)
               }
             }
           })
         context.asInstanceOf[RemoteNettyRpcCallContext].callback.onSuccess(cachedMsg)
       }
+    }
+  }
+
+  private def reusableBroadcast(shuffleId: Int): Option[Array[Byte]] = {
+    if (getReducerFileGroupResponseBroadcastEnabled) {
+      lifecycleManager.cachedBroadcastGetReducerFileGroupResponse(shuffleId).filter(_.nonEmpty)
+    } else {
+      None
     }
   }
 

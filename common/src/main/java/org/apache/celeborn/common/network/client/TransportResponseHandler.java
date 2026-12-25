@@ -59,6 +59,8 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
   private final ConcurrentHashMap<Long, RpcResponseCallback> outstandingRpcs;
   private final ConcurrentHashMap<Long, PushRequestInfo> outstandingPushes;
 
+  private volatile StatusCode pushTimeoutCloseStatus;
+
   /** Records the time (in system nanoseconds) that the last fetch or RPC request was sent. */
   private final AtomicLong timeOfLastRequestNs;
 
@@ -129,6 +131,7 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
   }
 
   public void failExpiredPushRequest() {
+    StatusCode timeoutStatus = pushTimeoutStatus();
     long currentTime = System.currentTimeMillis();
     Iterator<Map.Entry<Long, PushRequestInfo>> iter = outstandingPushes.entrySet().iterator();
     while (iter.hasNext()) {
@@ -136,23 +139,39 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
       if (entry.getValue().dueTime <= currentTime) {
         PushRequestInfo info = removePushRequest(entry.getKey());
         if (info != null) {
+          if (timeoutStatus != null && info.hasTimeoutHandler()) {
+            pushTimeoutCloseStatus = timeoutStatus;
+          }
           if (info.channelFuture != null) {
             info.channelFuture.cancel(true);
           }
-          String module = conf.getModuleName();
-          // When module name equals to DATA_MODULE, mean shuffle client push data, else means
-          // do data replication.
-          if (TransportModuleConstants.DATA_MODULE.equals(module)) {
-            info.callback.onFailure(new CelebornIOException(StatusCode.PUSH_DATA_TIMEOUT_PRIMARY));
-          } else if (TransportModuleConstants.PUSH_MODULE.equals(module)
-              || TransportModuleConstants.REPLICATE_MODULE.equals(module)) {
-            info.callback.onFailure(new CelebornIOException(StatusCode.PUSH_DATA_TIMEOUT_REPLICA));
+          info.handleTimeout();
+          if (timeoutStatus != null) {
+            info.callback.onFailure(new CelebornIOException(timeoutStatus));
           }
           info.channelFuture = null;
           info.callback = null;
         }
       }
     }
+  }
+
+  private StatusCode pushTimeoutStatus() {
+    String module = conf.getModuleName();
+    // When module name equals to DATA_MODULE, mean shuffle client push data, else means
+    // do data replication.
+    if (TransportModuleConstants.DATA_MODULE.equals(module)) {
+      return StatusCode.PUSH_DATA_TIMEOUT_PRIMARY;
+    } else if (TransportModuleConstants.PUSH_MODULE.equals(module)
+        || TransportModuleConstants.REPLICATE_MODULE.equals(module)) {
+      return StatusCode.PUSH_DATA_TIMEOUT_REPLICA;
+    }
+    return null;
+  }
+
+  private Throwable pushFailureCause(Throwable cause) {
+    StatusCode timeoutStatus = pushTimeoutCloseStatus;
+    return timeoutStatus == null ? cause : new CelebornIOException(timeoutStatus, cause);
   }
 
   public void failExpiredFetchRequest() {
@@ -255,12 +274,54 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
         long requestId = pushRequestIter.next();
         PushRequestInfo info = removePushRequest(requestId);
         if (info != null) {
-          info.callback.onFailure(cause);
+          info.callback.onFailure(pushFailureCause(cause));
         }
       } catch (Exception e) {
         logger.warn("RpcResponseCallback.onFailure throws exception", e);
       }
     }
+  }
+
+  /**
+   * Notifies the fetch callback when its success handler throws. The request has already been
+   * removed from the outstanding requests, so neither request timeout checks nor connection closure
+   * can fail it.
+   *
+   * <p>The caller rethrows the original error. Any distinct error thrown by the failure callback is
+   * added as a suppressed exception.
+   */
+  private void failAfterSuccessCallbackError(
+      ChunkReceivedCallback listener, int chunkIndex, Throwable cause) {
+    try {
+      listener.onFailure(chunkIndex, cause);
+    } catch (Throwable t) {
+      addSuppressedIfDistinct(cause, t);
+    }
+  }
+
+  /** Handles a failed success callback for an RPC or push request. */
+  private void failAfterSuccessCallbackError(RpcResponseCallback listener, Throwable cause) {
+    try {
+      listener.onFailure(cause);
+    } catch (Throwable t) {
+      addSuppressedIfDistinct(cause, t);
+    }
+  }
+
+  /**
+   * Avoids self-suppression and duplicate suppression when {@code sendRpcSync} has already attached
+   * the failure before completing its future.
+   */
+  static void addSuppressedIfDistinct(Throwable cause, Throwable suppressed) {
+    if (suppressed == cause) {
+      return;
+    }
+    for (Throwable existing : cause.getSuppressed()) {
+      if (existing == suppressed) {
+        return;
+      }
+    }
+    cause.addSuppressed(suppressed);
   }
 
   @Override
@@ -328,6 +389,9 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
       } else {
         try {
           info.callback.onSuccess(resp.streamChunkSlice.chunkIndex, resp.body());
+        } catch (Throwable t) {
+          failAfterSuccessCallbackError(info.callback, resp.streamChunkSlice.chunkIndex, t);
+          throw t;
         } finally {
           resp.body().release();
         }
@@ -353,25 +417,21 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
     } else if (message instanceof RpcResponse) {
       RpcResponse resp = (RpcResponse) message;
       PushRequestInfo info = removePushRequest(resp.requestId);
-      if (info == null) {
-        RpcResponseCallback listener = removeRpcRequest(resp.requestId);
-        if (listener == null) {
-          logger.warn(
-              "Ignoring response for RPC {} from {} ({} bytes) since it is not outstanding",
-              resp.requestId,
-              NettyUtils.getRemoteAddress(channel),
-              resp.body().size());
-          resp.body().release();
-        } else {
-          try {
-            listener.onSuccess(resp.body().nioByteBuffer());
-          } finally {
-            resp.body().release();
-          }
-        }
+      RpcResponseCallback listener =
+          info == null ? removeRpcRequest(resp.requestId) : info.callback;
+      if (listener == null) {
+        logger.warn(
+            "Ignoring response for RPC {} from {} ({} bytes) since it is not outstanding",
+            resp.requestId,
+            NettyUtils.getRemoteAddress(channel),
+            resp.body().size());
+        resp.body().release();
       } else {
         try {
-          info.callback.onSuccess(resp.body().nioByteBuffer());
+          listener.onSuccess(resp.body().nioByteBuffer());
+        } catch (Throwable t) {
+          failAfterSuccessCallbackError(listener, t);
+          throw t;
         } finally {
           resp.body().release();
         }
@@ -436,7 +496,7 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
     if (info != null) {
       RpcResponseCallback callback = info.callback;
       if (callback != null) {
-        callback.onFailure(new CelebornIOException(errorMsg, cause));
+        callback.onFailure(pushFailureCause(new CelebornIOException(errorMsg, cause)));
       } else {
         logger.warn(
             "PushRequestInfo {} callback is null when handle push request failure", pushRequestId);

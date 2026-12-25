@@ -30,6 +30,30 @@ CELEBORN_WORKER_OFFHEAP_MEMORY=4g
 ```
 3. Modify configurations in `$CELEBORN_HOME/conf/celeborn-defaults.conf`.
 
+For each local directory in `celeborn.worker.storage.dirs`, the Worker stores shuffle files
+under the subdirectory named by `celeborn.worker.storage.workingDir`. This working root
+may be a mount point or a symbolic link. Application and shuffle directories below it
+must be real directories.
+
+Restrict writes to the working root and its contents to the Worker and trusted administrators.
+Protect the parent directories of both the configured path and its resolved target so that
+other users cannot rename or replace any component. Do not move the root, change its mount,
+or retarget a symbolic link while the Worker is running. The Worker relies on these permissions
+when it checks and opens local paths. Local readers need only directory traversal and file
+read permissions.
+
+To recover shuffle files after a graceful restart, keep the same storage roots and working
+directory. If a local file under a configured root is temporarily unavailable at startup,
+the Worker keeps its checkpoint entry until the shuffle expires. The Worker checks the
+file again on the next read request. If the check fails, that request fails and a later
+request can try again. The Worker does not scan for returning disks.
+
+Recovered paths must match the configured storage, application, shuffle and file name.
+Local data files must match their checkpointed lengths. MAP partitions also need their
+indexes. If sorting removed a REDUCE partition's original file, recovery needs the sorted
+file and its index. The Worker checks that the index covers the entire file when it first
+loads the index.
+
 EXAMPLE: single master cluster
 ```properties
 # used by client and worker to connect to master
@@ -112,6 +136,14 @@ celeborn.worker.replicate.fastFail.duration 240s
 celeborn.worker.monitor.disk.enabled false
 ```
 
+Note: In an HA cluster, each master runs a Ratis JvmPauseMonitor. If the JVM or the host is paused
+longer than `celeborn.master.ha.ratis.raft.server.close.threshold` (default 60s), the local raft
+server is closed and the master leaves the raft group; the process must be restarted to recover.
+Avoid operations that suspend the JVM for a long time on production masters, e.g. `jmap -F`,
+heap dumps, or `jcmd <pid> GC.class_histogram` (which forces a full GC by default; the `all=true`
+form skips the forced GC but still walks the whole heap). Prefer low-intrusion diagnostics such as
+`jstat -gcutil <pid> <interval>` for GC observation.
+
 Flink engine related configurations:
 ```properties
 # If you are using Celeborn for flink, these settings will be needed.
@@ -155,7 +187,7 @@ WorkerRef: null
 ```
 
 ## Deploy Spark client
-Celeborn release binary contains clients for Spark 2.x and Spark 3.x, copy the corresponding client jar into Spark's
+Celeborn release binary contains clients for Spark 3.x and Spark 4.x, copy the corresponding client jar into Spark's
 `jars/` directory:
 
 Copy `$CELEBORN_HOME/spark/celeborn-client-spark-<spark.major.version>-shaded_<scala.binary.version>-<celeborn.version>.jar` to `$SPARK_HOME/jars/`.
@@ -177,7 +209,7 @@ spark.shuffle.service.enabled false
 
 # options: hash, sort
 # Hash shuffle writer use (partition count) * (celeborn.push.buffer.max.size) * (spark.executor.cores) memory.
-# Sort shuffle writer uses less memory than hash shuffle writer, if your shuffle partition count is large, try to use sort hash writer.  
+# Sort shuffle writer uses less memory than hash shuffle writer, if your shuffle partition count is large, try to use sort shuffle writer.
 spark.celeborn.client.spark.shuffle.writer hash
 
 # We recommend setting `spark.celeborn.client.push.replicate.enabled` to true to enable server-side data replication
@@ -200,25 +232,38 @@ spark.sql.adaptive.skewJoin.enabled true
 # Support Spark Dynamic Resource Allocation
 # Required Spark version >= 3.5.0
 spark.shuffle.sort.io.plugin.class org.apache.spark.shuffle.celeborn.CelebornShuffleDataIO
-# Required Spark version >= 3.4.0, highly recommended to disable
-spark.dynamicAllocation.shuffleTracking.enabled false
+# Available since Spark 3.0; enabled by default since Spark 3.4.
+# With AUTO (default) or ALWAYS fallback, keep tracking enabled to protect local-disk shuffle data.
+spark.dynamicAllocation.shuffleTracking.enabled true
 
 # Support ShuffleManager when defined in user jars
 # Required Spark version < 4.0.0 or without SPARK-45762, highly recommended to false for ShuffleManager in user-defined jar specified by --jars or spark.jars
 spark.executor.userClassPathFirst false
 ```
 
+With DRA enabled, `AUTO` and `ALWAYS` fallback policies require shuffle tracking unless an external
+shuffle service or Spark shuffle decommissioning is configured. Shuffle decommissioning requires
+`spark.decommission.enabled=true` and `spark.storage.decommission.shuffleBlocks.enabled=true`;
+also enable `spark.storage.decommission.enabled` to migrate stored blocks.
+To keep all shuffle data on Celeborn, set `spark.celeborn.client.spark.shuffle.fallback.policy=NEVER`.
+With `NEVER`, the application fails rather than falling back when Celeborn cannot serve a shuffle.
+Shuffle tracking can then be disabled to release idle executors promptly, but only when Spark's
+dynamic allocation check still passes without it: either use Spark 3.5 or later with
+`spark.shuffle.sort.io.plugin.class=org.apache.spark.shuffle.celeborn.CelebornShuffleDataIO`, or
+enable Spark shuffle decommissioning as described above. Otherwise, for example on Spark 3.4 without
+an external shuffle service or shuffle decommissioning, Spark rejects dynamic allocation at startup.
+
 ## Deploy Flink client
 
 **Important: Only Flink batch jobs are supported for now. Due to the Shuffle Service in Flink is cluster-granularity, if you want to use Celeborn in a session cluster, it will not be able to submit both streaming and batch job to the same cluster. We plan to get rid of this restriction for Hybrid Shuffle mode in a future release.**
 
-Celeborn release binary contains clients for Flink 1.18.x, Flink 1.19.x, Flink 1.20.x, Flink 2.0.x, Flink 2.1.x, Flink 2.2.x, copy the corresponding client jar into Flink's
+Celeborn release binary contains clients for Flink 1.18.x, Flink 1.19.x, Flink 1.20.x, Flink 2.0.x, Flink 2.1.x, Flink 2.2.x, Flink 2.3.x, copy the corresponding client jar into Flink's
 `lib/` directory:
 
 Copy `$CELEBORN_HOME/flink/celeborn-client-flink-<flink.version>-shaded_<scala.binary.version>-<celeborn.version>.jar` to `$FLINK_HOME/lib/`.
 
 ### Flink Configuration
-Celeborn supports two Flink integration strategies: remote shuffle service (since Flink 1.16) and [hybrid shuffle](https://nightlies.apache.org/flink/flink-docs-stable/docs/ops/batch/batch_shuffle/#hybrid-shuffle) (since Flink 1.20).
+Celeborn supports two Flink integration strategies: remote shuffle service (since Flink 1.18) and [hybrid shuffle](https://nightlies.apache.org/flink/flink-docs-stable/docs/ops/batch/batch_shuffle/#hybrid-shuffle) (since Flink 1.20).
 
 To use Celeborn, you can choose one of them and add the following Flink configurations.
 

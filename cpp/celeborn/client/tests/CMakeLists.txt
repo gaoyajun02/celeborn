@@ -19,8 +19,10 @@ add_executable(
         PushDataCallbackTest.cpp
         PushMergedDataCallbackTest.cpp
         ShuffleClientImplTest.cpp
+        CelebornInputStreamTest.cpp
         CelebornInputStreamRetryTest.cpp
         PushStateTest.cpp
+        PushStrategyTest.cpp
         ReviveManagerTest.cpp
         Lz4DecompressorTest.cpp
         ZstdDecompressorTest.cpp

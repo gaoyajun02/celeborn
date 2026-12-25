@@ -47,7 +47,7 @@ object Dependencies {
   val commonsCryptoVersion = "1.0.0"
   val commonsIoVersion = "2.17.0"
   val commonsLoggingVersion = "1.1.3"
-  val commonsLang3Version = "3.17.0"
+  val commonsLang3Version = sparkClientProjects.map(_.commonsLang3Version).getOrElse("3.20.0")
   val commonsCollectionsVersion = "3.2.2"
   val findbugsVersion = "1.3.9"
   val guavaVersion = "33.1.0-jre"
@@ -57,14 +57,15 @@ object Dependencies {
   val junitInterfaceVersion = "0.13.3"
   // don't forget update `junitInterfaceVersion` when we upgrade junit
   val junitVersion = "4.13.2"
+  val jolVersion = "0.17"
   val leveldbJniVersion = "1.8"
   val log4j2Version = "2.25.4"
   val disruptorVersion = "3.4.4"
   val jdkToolsVersion = "0.1"
   val metricsVersion = "4.2.25"
   val mockitoVersion = "4.11.0"
-  val nettyVersion = "4.2.10.Final"
-  val ratisVersion = "3.2.2"
+  val nettyVersion = "4.2.17.Final"
+  val ratisVersion = "3.3.1"
   val roaringBitmapVersion = "1.0.6"
   val rocksdbJniVersion = "9.10.0"
   val jacksonVersion = "2.15.3"
@@ -138,10 +139,12 @@ object Dependencies {
   val commonsCollections = "commons-collections" % "commons-collections" % commonsCollectionsVersion
   val hadoopAliyun = "org.apache.hadoop" % "hadoop-aliyun" % hadoopVersion
   val aliyunOss = "com.aliyun.oss" % "aliyun-sdk-oss" % aliyunOssVersion
+  val hadoopAzure = "org.apache.hadoop" % "hadoop-azure" % hadoopVersion
   val ioDropwizardMetricsCore = "io.dropwizard.metrics" % "metrics-core" % metricsVersion
   val ioDropwizardMetricsGraphite = "io.dropwizard.metrics" % "metrics-graphite" % metricsVersion excludeAll (
     ExclusionRule("com.rabbitmq", "amqp-client"))
   val ioDropwizardMetricsJvm = "io.dropwizard.metrics" % "metrics-jvm" % metricsVersion
+  val ioDropwizardMetricsJmx = "io.dropwizard.metrics" % "metrics-jmx" % metricsVersion
   val ioNetty = "io.netty" % "netty-all" % nettyVersion excludeAll(
     ExclusionRule("io.netty", "netty-codec-haproxy"),
     ExclusionRule("io.netty", "netty-codec-memcache"),
@@ -157,6 +160,10 @@ object Dependencies {
     ExclusionRule("io.netty", "netty-transport-udt"),
     ExclusionRule("io.netty", "netty-transport-sctp"),
     ExclusionRule("io.netty", "netty-handler-ssl-ocsp"),
+    // Netty 4.2 merged the QUIC/HTTP3 stack into netty-all; see pom.xml for details.
+    ExclusionRule("io.netty", "netty-codec-http3"),
+    ExclusionRule("io.netty", "netty-codec-classes-quic"),
+    ExclusionRule("io.netty", "netty-codec-native-quic"),
     ExclusionRule("org.jctools", "jctools-core")
   )
   val ioNettyEpollLinuxX8664 = "io.netty" % "netty-transport-native-epoll" % nettyVersion classifier "linux-x86_64"
@@ -244,6 +251,7 @@ object Dependencies {
   // https://www.scala-sbt.org/1.x/docs/Testing.html
   val junitInterface = "com.github.sbt" % "junit-interface" % junitInterfaceVersion
   val junit = "junit" % "junit" % junitVersion
+  val jolCore = "org.openjdk.jol" % "jol-core" % jolVersion
   val mockitoCore = "org.mockito" % "mockito-core" % mockitoVersion
   val mockitoInline = "org.mockito" % "mockito-inline" % mockitoVersion
   val scalatestMockito = "org.mockito" %% "mockito-scala-scalatest" % scalatestMockitoVersion
@@ -319,7 +327,8 @@ object CelebornCommonSettings {
   val SCALA_2_13_8 = "2.13.8"
   val SCALA_2_13_16 = "2.13.16"
   val SCALA_2_13_17 = "2.13.17"
-  val ALL_SCALA_VERSIONS = Seq(SCALA_2_11_12, SCALA_2_12_10, SCALA_2_12_15, SCALA_2_12_17, SCALA_2_12_18, SCALA_2_13_5, SCALA_2_13_8, SCALA_2_13_16, SCALA_2_13_17)
+  val SCALA_2_13_18 = "2.13.18"
+  val ALL_SCALA_VERSIONS = Seq(SCALA_2_11_12, SCALA_2_12_10, SCALA_2_12_15, SCALA_2_12_17, SCALA_2_12_18, SCALA_2_13_5, SCALA_2_13_8, SCALA_2_13_16, SCALA_2_13_17, SCALA_2_13_18)
 
   val DEFAULT_SCALA_VERSION = SCALA_2_12_18
 
@@ -526,6 +535,7 @@ object Utils {
     case Some("spark-3.5") => Some(Spark35)
     case Some("spark-4.0") => Some(Spark40)
     case Some("spark-4.1") => Some(Spark41)
+    case Some("spark-4.2") => Some(Spark42)
     case _ => None
   }
 
@@ -540,6 +550,7 @@ object Utils {
     case Some("flink-2.0") => Some(Flink20)
     case Some("flink-2.1") => Some(Flink21)
     case Some("flink-2.2") => Some(Flink22)
+    case Some("flink-2.3") => Some(Flink23)
     case _ => None
   }
 
@@ -638,6 +649,7 @@ object CeleborMPU {
 
   lazy val hadoopAwsDependencies = Seq(Dependencies.hadoopAws, Dependencies.awsS3, Dependencies.awsSTS)
   lazy val hadoopAliyunDependencies = Seq(Dependencies.commonsCollections, Dependencies.hadoopAliyun, Dependencies.aliyunOss)
+  lazy val hadoopAzureDependencies = Seq(Dependencies.hadoopAzure)
 
   lazy val celeborMPU = Project("celeborn-multipart-uploader-s3", file("multipart-uploader/multipart-uploader-s3"))
     .dependsOn(CelebornService.service % "test->test;compile->compile")
@@ -676,6 +688,7 @@ object CelebornCommon {
         Dependencies.ioDropwizardMetricsCore,
         Dependencies.ioDropwizardMetricsGraphite,
         Dependencies.ioDropwizardMetricsJvm,
+        Dependencies.ioDropwizardMetricsJmx,
         Dependencies.ioNetty,
         Dependencies.ioNettyEpollLinuxX8664,
         Dependencies.ioNettyEpollLinuxAarch64,
@@ -685,7 +698,6 @@ object CelebornCommon {
         Dependencies.commonsLang3,
         Dependencies.hadoopClientApi,
         Dependencies.hadoopClientRuntime,
-        Dependencies.jdkTools,
         Dependencies.leveldbJniAll,
         Dependencies.roaringBitmap,
         Dependencies.scalaReflect,
@@ -698,24 +710,43 @@ object CelebornCommon {
         Dependencies.jacksonCore,
         Dependencies.jacksonDatabind,
         Dependencies.jacksonAnnotations,
+        Dependencies.jolCore % "test",
         Dependencies.log4jSlf4jImpl % "test",
         Dependencies.log4j12Api % "test",
         // SSL support
         Dependencies.bouncycastleBcprovJdk18on,
         Dependencies.bouncycastleBcpkixJdk18on
       ) ++ commonUnitTestDependencies,
+      // maven-jdk-tools-wrapper (jdkTools) only provides jdk.tools (tools.jar) on
+      // JDK 8; on JDK 9+ the tools API is built into the JDK, so the wrapper is a
+      // no-op there. Gate it to JDK 8 to match the `JDKTools` plugin
+      // (project/JDKTools.scala) and the Maven `jdk-8` profile, and to keep the
+      // sbt/maven classpaths in sync (see dev/dependencies.sh).
+      libraryDependencies ++=
+        (if (System.getProperty("java.specification.version").startsWith("1."))
+          Seq(Dependencies.jdkTools) else Nil),
 
       Compile / sourceGenerators += Def.task {
-        val file = (Compile / sourceManaged).value / "org" / "apache" / "celeborn" / "package.scala"
-        streams.value.log.info(s"geneate version information file ${file.toPath}")
-        IO.write(file,
+        val dir = (Compile / sourceManaged).value / "org" / "apache" / "celeborn"
+        val packageFile = dir / "package.scala"
+        streams.value.log.info(s"geneate version information file ${packageFile.toPath}")
+        IO.write(packageFile,
           s"""package org.apache
              |
              |package object celeborn {
              |  val VERSION = "${version.value}"
              |}
              |""".stripMargin)
-        Seq(file)
+        // Filter the maven template (src/main/java-templates, processed by
+        // templating-maven-plugin in maven builds) the same way, so both build
+        // systems produce the same compile-time build info constants.
+        val constantsFile = dir / "ProjectConstants.java"
+        val template = baseDirectory.value / "src" / "main" / "java-templates" /
+          "org" / "apache" / "celeborn" / "ProjectConstants.java"
+        IO.write(constantsFile, IO.read(template)
+          .replace("${project.version}", version.value)
+          .replace("${git.revision}", gitHeadCommit.value.getOrElse("N/A")))
+        Seq(packageFile, constantsFile)
         // generate version task depends on PB generate to avoid concurrency generate source files
       }.dependsOn(Compile / PB.generate),
 
@@ -805,6 +836,10 @@ object CelebornMaster {
       Seq.empty
     }
 
+  // ADLS Gen2 (abfs/abfss) needs no MPU module, so it can be combined with aws or aliyun.
+  val azureDependencies =
+    if (profiles.exists(_.startsWith("azure"))) CeleborMPU.hadoopAzureDependencies else Seq.empty
+
   lazy val jmhDependencies = Seq(Dependencies.jmhCore, Dependencies.jmhGeneratorAnnprocess)
 
   lazy val master = Project("celeborn-master", file("master"))
@@ -834,7 +869,7 @@ object CelebornMaster {
         Dependencies.ratisServer,
         Dependencies.ratisShell,
         Dependencies.scalatestMockito % "test",
-      ) ++ commonUnitTestDependencies ++ mpuDependencies ++ jmhDependencies
+      ) ++ commonUnitTestDependencies ++ mpuDependencies ++ azureDependencies ++ jmhDependencies
     )
 }
 
@@ -874,6 +909,11 @@ object CelebornWorker {
         Dependencies.jerseyTestFrameworkProviderJetty % "test"
       ) ++ commonUnitTestDependencies
     )
+
+  if (profiles.exists(_.startsWith("azure"))) {
+    // ADLS Gen2 (abfs/abfss) goes through the generic Hadoop FileSystem path, no MPU needed.
+    worker = worker.settings(libraryDependencies ++= CelebornMaster.azureDependencies)
+  }
 }
 
 ////////////////////////////////////////////////////////
@@ -888,10 +928,11 @@ object Spark30 extends SparkClientProjects {
   val sparkClientShadedProjectName = "celeborn-client-spark-3-shaded"
 
   val lz4JavaVersion = "1.7.1"
-  val sparkProjectScalaVersion = "2.12.10"
+  val sparkProjectScalaVersion = "2.12.18"
 
   val sparkVersion = "3.0.3"
   val zstdJniVersion = "1.4.4-3"
+  override val commonsLang3Version: String = "3.17.0"
 }
 
 object Spark31 extends SparkClientProjects {
@@ -902,10 +943,11 @@ object Spark31 extends SparkClientProjects {
   val sparkClientShadedProjectName = "celeborn-client-spark-3-shaded"
 
   val lz4JavaVersion = "1.7.1"
-  val sparkProjectScalaVersion = "2.12.10"
+  val sparkProjectScalaVersion = "2.12.18"
 
   val sparkVersion = "3.1.3"
   val zstdJniVersion = "1.4.8-1"
+  override val commonsLang3Version: String = "3.17.0"
 }
 
 object Spark32 extends SparkClientProjects {
@@ -916,10 +958,11 @@ object Spark32 extends SparkClientProjects {
   val sparkClientShadedProjectName = "celeborn-client-spark-3-shaded"
 
   val lz4JavaVersion = "1.7.1"
-  val sparkProjectScalaVersion = "2.12.15"
+  val sparkProjectScalaVersion = "2.12.18"
 
   val sparkVersion = "3.2.4"
   val zstdJniVersion = "1.5.0-4"
+  override val commonsLang3Version: String = "3.17.0"
 }
 
 object Spark33 extends SparkClientProjects {
@@ -932,11 +975,12 @@ object Spark33 extends SparkClientProjects {
   // val jacksonVersion = "2.13.4"
   // val jacksonDatabindVersion = "2.13.4.2"
   val lz4JavaVersion = "1.8.0"
-  val sparkProjectScalaVersion = "2.12.15"
+  val sparkProjectScalaVersion = "2.12.18"
   // scalaBinaryVersion
   // val scalaBinaryVersion = "2.12"
   val sparkVersion = "3.3.4"
   val zstdJniVersion = "1.5.2-1"
+  override val commonsLang3Version: String = "3.17.0"
 }
 
 object Spark34 extends SparkClientProjects {
@@ -947,10 +991,11 @@ object Spark34 extends SparkClientProjects {
   val sparkClientShadedProjectName = "celeborn-client-spark-3-shaded"
 
   val lz4JavaVersion = "1.8.0"
-  val sparkProjectScalaVersion = "2.12.17"
+  val sparkProjectScalaVersion = "2.12.18"
 
   val sparkVersion = "3.4.4"
   val zstdJniVersion = "1.5.2-5"
+  override val commonsLang3Version: String = "3.17.0"
 }
 
 object Spark35 extends SparkClientProjects {
@@ -963,8 +1008,9 @@ object Spark35 extends SparkClientProjects {
   val lz4JavaVersion = "1.8.0"
   val sparkProjectScalaVersion = "2.12.18"
 
-  val sparkVersion = "3.5.8"
+  val sparkVersion = "3.5.9"
   val zstdJniVersion = "1.5.5-4"
+  override val commonsLang3Version: String = "3.17.0"
 
   override val sparkColumnarShuffleVersion: String = "3.5"
 }
@@ -983,6 +1029,7 @@ object Spark40 extends SparkClientProjects {
   val zstdJniVersion = "1.5.6-9"
   val scalaBinaryVersion = "2.13"
 
+  override val servletSourceDir: String = "scala-spark4"
   override val sparkColumnarShuffleVersion: String = "4"
 }
 
@@ -1000,7 +1047,29 @@ object Spark41 extends SparkClientProjects {
   val zstdJniVersion = "1.5.7-6"
   val scalaBinaryVersion = "2.13"
 
+  override val servletSourceDir: String = "scala-spark4"
   override val sparkColumnarShuffleVersion: String = "4"
+  override val paranamerVersionOverride: Option[String] = Some("2.8.3")
+}
+
+object Spark42 extends SparkClientProjects {
+
+  val sparkClientProjectPath = "client-spark/spark-3"
+  val sparkClientProjectName = "celeborn-client-spark-4"
+  val sparkClientShadedProjectPath = "client-spark/spark-4-shaded"
+  val sparkClientShadedProjectName = "celeborn-client-spark-4-shaded"
+
+  val lz4JavaVersion = "1.11.0"
+  val sparkProjectScalaVersion = "2.13.18"
+
+  val sparkVersion = "4.2.0"
+  val zstdJniVersion = "1.5.7-7"
+  val scalaBinaryVersion = "2.13"
+
+  override val lz4JavaGroup = "at.yawk.lz4"
+  override val servletSourceDir: String = "scala-spark4"
+  override val sparkColumnarShuffleVersion: String = "4"
+  override val paranamerVersionOverride: Option[String] = Some("2.8.3")
 }
 
 trait SparkClientProjects {
@@ -1015,18 +1084,25 @@ trait SparkClientProjects {
   val sparkProjectScalaVersion: String
   val sparkVersion: String
   val zstdJniVersion: String
+  val commonsLang3Version: String = "3.20.0"
+
+  val paranamerVersionOverride: Option[String] = None
 
   val includeColumnarShuffle: Boolean = true
 
+  // Mirrors Maven's `servlet.source.dir`: Spark 3.x uses javax.servlet,
+  // Spark 4.x uses jakarta.servlet.
+  val servletSourceDir: String = "scala-spark3"
+
   def modules: Seq[Project] = {
-    val seq = Seq(sparkCommon, sparkClient, sparkIt, sparkGroup, sparkClientShade)
+    val seq = Seq(sparkCommon, sparkClient, sparkClientUi, sparkIt, sparkGroup, sparkClientShade)
     if (includeColumnarShuffle) seq ++ Seq(sparkColumnarCommon, sparkColumnarShuffle) else seq
   }
 
   // for test only, don't use this group for any other projects
   lazy val sparkGroup = {
     val p = (project withId "celeborn-spark-group")
-      .aggregate(sparkCommon, sparkClient, sparkIt)
+      .aggregate(sparkCommon, sparkClient, sparkClientUi, sparkIt)
     if (includeColumnarShuffle) {
       p.aggregate(sparkColumnarCommon, sparkColumnarShuffle)
     } else {
@@ -1061,7 +1137,26 @@ trait SparkClientProjects {
           "org.apache.spark" %% "spark-sql" % sparkVersion % "provided",
           Dependencies.javaxServletApi % "test",
           Dependencies.jakartaServletApi % "test"
-        ) ++ commonUnitTestDependencies ++ Seq(Dependencies.mockitoInline % "test")
+        ) ++ commonUnitTestDependencies ++ Seq(Dependencies.mockitoInline % "test"),
+        dependencyOverrides ++= paranamerVersionOverride
+          .map(v => Seq("com.thoughtworks.paranamer" % "paranamer" % v))
+          .getOrElse(Seq.empty)
+      )
+  }
+
+  def sparkClientUi: Project = {
+    Project("celeborn-client-spark-3-ui", file("client-spark/spark-3-ui"))
+      .dependsOn(sparkClient)
+      .settings (
+        commonSettings,
+        libraryDependencies ++= Seq(
+          "org.apache.spark" %% "spark-core" % sparkVersion % "provided",
+          "org.apache.spark" %% "spark-sql" % sparkVersion % "provided",
+          Dependencies.javaxServletApi % "provided",
+          Dependencies.jakartaServletApi % "provided"
+        ) ++ commonUnitTestDependencies,
+        // Mirrors Maven's build-helper-maven-plugin `add-servlet-source` execution.
+        Compile / unmanagedSourceDirectories += baseDirectory.value / "src" / "main" / servletSourceDir
       )
   }
 
@@ -1103,6 +1198,7 @@ trait SparkClientProjects {
       .dependsOn(CelebornMaster.master % "test->test;compile->compile")
       .dependsOn(CelebornWorker.worker % "test->test;compile->compile")
       .dependsOn(sparkClient % "test->test;compile->compile")
+      .dependsOn(sparkClientUi % "test->test;test->compile")
       .settings (
         commonSettings,
         libraryDependencies ++= Seq(
@@ -1139,6 +1235,7 @@ trait SparkClientProjects {
   def sparkClientShade: Project = {
     var p = Project(sparkClientShadedProjectName, file(sparkClientShadedProjectPath))
       .dependsOn(sparkClient)
+      .dependsOn(sparkClientUi)
 
     if (includeColumnarShuffle) {
       p = p.dependsOn(sparkColumnarShuffle)
@@ -1279,6 +1376,16 @@ object Flink22 extends FlinkClientProjects {
   val flinkClientProjectName = "celeborn-client-flink-2_2"
   val flinkClientShadedProjectPath: String = "client-flink/flink-2.2-shaded"
   val flinkClientShadedProjectName: String = "celeborn-client-flink-2_2-shaded"
+}
+
+object Flink23 extends FlinkClientProjects {
+  val flinkVersion = "2.3.0"
+
+  // note that SBT does not allow using the period symbol (.) in project names.
+  val flinkClientProjectPath = "client-flink/flink-2.3"
+  val flinkClientProjectName = "celeborn-client-flink-2_3"
+  val flinkClientShadedProjectPath: String = "client-flink/flink-2.3-shaded"
+  val flinkClientShadedProjectName: String = "celeborn-client-flink-2_3-shaded"
 }
 
 trait FlinkClientProjects {
@@ -1899,7 +2006,6 @@ object TezClientProjects {
           ShadeRule.rename("org.roaringbitmap.**" -> "org.apache.celeborn.shaded.org.roaringbitmap.@1").inAll,
           ShadeRule.rename("io.dropwizard.metrics.**" -> "org.apache.celeborn.shaded.io.dropwizard.metrics.@1").inAll,
           ShadeRule.rename("com.codahale.metrics.**" -> "org.apache.celeborn.shaded.com.codahale.metrics.@1").inAll,
-          ShadeRule.rename("com.github.luben.**" -> "org.apache.celeborn.shaded.com.github.luben.@1").inAll,
         ),
 
         (assembly / assemblyMergeStrategy) := {

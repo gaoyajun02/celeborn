@@ -72,7 +72,8 @@ public class RemoteShuffleMasterSuiteJ {
     int startPort = Utils$.MODULE$.selectRandomInt(1024, 65535);
     configuration.setString("celeborn.master.port", String.valueOf(startPort));
     configuration.setString("celeborn.master.endpoints", "localhost:" + startPort);
-    configuration.setString("celeborn.client.application.heartbeatInterval", "30s");
+    configuration.setString(
+        CelebornConf.TEST_CLIENT_APPLICATION_HEARTBEAT_ENABLED().key(), "false");
     remoteShuffleMaster = createShuffleMaster(configuration);
   }
 

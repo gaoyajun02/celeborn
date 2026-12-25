@@ -126,6 +126,9 @@ public class SortBasedPusher extends MemoryConsumer {
   private int[] inversedShuffledPartitions = null;
   private final SendBufferPool sendBufferPool;
 
+  // Bytes pushed before compression, for the shuffle compression ratio.
+  private long uncompressedBytesWritten = 0;
+
   final MemoryThresholdManager memoryThresholdManager;
 
   private final boolean useAdaptiveThreshold;
@@ -199,7 +202,7 @@ public class SortBasedPusher extends MemoryConsumer {
     this.memoryThresholdManager =
         new MemoryThresholdManager(maxMemoryFactor, conf.clientPushSortSmallPushTolerateFactor());
 
-    int initialSize = Math.min((int) pushSortMemoryThreshold / 8, 1024 * 1024);
+    long initialSize = Math.min(pushSortMemoryThreshold / Long.BYTES, 1024L * 1024);
     this.inMemSorter = new ShuffleInMemorySorter(this, initialSize);
     this.peakMemoryUsedBytes = getMemoryUsage();
   }
@@ -234,6 +237,7 @@ public class SortBasedPusher extends MemoryConsumer {
                   numPartitions);
           mapStatusLengths[currentPartition].add(bytesWritten);
           afterPush.accept(bytesWritten);
+          uncompressedBytesWritten += offSet;
           memoryThresholdManager.updateStats(offSet, offSet == pushBufferMaxSize);
           currentPartition = partition;
           offSet = 0;
@@ -246,7 +250,8 @@ public class SortBasedPusher extends MemoryConsumer {
 
       if (offSet + recordSize > dataBuf.length) {
         try {
-          dataPusher.addTask(partition, dataBuf, offSet);
+          dataBuf = dataPusher.addTaskAndSwapBuffer(partition, dataBuf, offSet);
+          uncompressedBytesWritten += offSet;
           memoryThresholdManager.updateStats(offSet, true);
         } catch (InterruptedException e) {
           TaskInterruptedHelper.throwTaskKillException();
@@ -261,7 +266,8 @@ public class SortBasedPusher extends MemoryConsumer {
     }
     if (offSet > 0) {
       try {
-        dataPusher.addTask(currentPartition, dataBuf, offSet);
+        dataPusher.addTaskAndSwapBuffer(currentPartition, dataBuf, offSet);
+        uncompressedBytesWritten += offSet;
         memoryThresholdManager.updateStats(offSet, offSet == pushBufferMaxSize);
       } catch (InterruptedException e) {
         TaskInterruptedHelper.throwTaskKillException();
@@ -473,6 +479,10 @@ public class SortBasedPusher extends MemoryConsumer {
   long getPeakMemoryUsedBytes() {
     updatePeakMemoryUsed();
     return peakMemoryUsedBytes;
+  }
+
+  public long getUncompressedBytesWritten() {
+    return uncompressedBytesWritten;
   }
 
   private long freeMemory() {

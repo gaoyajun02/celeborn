@@ -18,6 +18,7 @@
 package org.apache.celeborn.tests.spark
 
 import java.io.IOException
+import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
 import org.apache.spark.{BarrierTaskContext, ShuffleDependency, SparkConf, SparkContextHelper, SparkException, TaskContext}
@@ -29,6 +30,7 @@ import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.celeborn.client.ShuffleClient
+import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus
 import org.apache.celeborn.common.protocol.ShuffleMode
 import org.apache.celeborn.tests.spark.fetch.failure.ShuffleReaderGetHooks
 
@@ -93,7 +95,15 @@ class CelebornFetchFailureSuite extends AnyFunSuite
         .config("spark.sql.shuffle.partitions", 2)
         .config("spark.celeborn.shuffle.forceFallback.partition.enabled", false)
         .config("spark.celeborn.client.spark.stageRerun.enabled", "false")
+        .config("spark.celeborn.client.spark.fetch.cleanFailedShuffle", "false")
         .getOrCreate()
+
+      val shuffleMgr = SparkContextHelper.env
+        .shuffleManager
+        .asInstanceOf[SparkShuffleManager]
+      val statuses = new LinkedBlockingQueue[(Int, Int, FetchStatus)]()
+      shuffleMgr.registerShuffleMappingListener((appId, _, shuffleId, status) =>
+        statuses.add((appId, shuffleId, status)))
 
       val value = Range(1, 10000).mkString(",")
       val tuples = sparkSession.sparkContext.parallelize(1 to 10000, 2)
@@ -105,12 +115,11 @@ class CelebornFetchFailureSuite extends AnyFunSuite
         assert(elem._2.mkString(",").equals(value))
       }
 
-      val shuffleMgr = SparkContextHelper.env
-        .shuffleManager
-        .asInstanceOf[SparkShuffleManager]
       val lifecycleManager = shuffleMgr.getLifecycleManager
 
+      assert(statuses.poll(10, TimeUnit.SECONDS) == ((0, 0, FetchStatus.AVAILABLE)))
       shuffleMgr.unregisterShuffle(0)
+      assert(statuses.poll(10, TimeUnit.SECONDS) == ((0, 0, FetchStatus.UNAVAILABLE)))
       assert(lifecycleManager.getUnregisterShuffleTime().containsKey(0))
 
       sparkSession.stop()
@@ -319,6 +328,7 @@ class CelebornFetchFailureSuite extends AnyFunSuite
             appShuffleId,
             -1,
             context.partitionId(),
+            "unknown",
             new IOException("forced"))
         }
         iter

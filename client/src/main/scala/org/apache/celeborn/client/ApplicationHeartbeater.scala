@@ -18,7 +18,7 @@
 package org.apache.celeborn.client
 
 import java.util
-import java.util.concurrent.{ConcurrentHashMap, ScheduledFuture, TimeUnit}
+import java.util.concurrent.{Callable, ConcurrentHashMap, ScheduledFuture, TimeoutException, TimeUnit}
 import java.util.function.Consumer
 
 import scala.collection.JavaConverters._
@@ -28,6 +28,7 @@ import org.apache.commons.lang3.StringUtils
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.client.MasterClient
 import org.apache.celeborn.common.internal.Logging
+import org.apache.celeborn.common.metrics.ClientMetric
 import org.apache.celeborn.common.protocol.PbReviseLostShufflesResponse
 import org.apache.celeborn.common.protocol.message.ControlMessages.{ApplicationLost, ApplicationLostResponse, CheckQuotaResponse, HeartbeatFromApplication, HeartbeatFromApplicationResponse, ReviseLostShuffles, ZERO_UUID}
 import org.apache.celeborn.common.protocol.message.StatusCode
@@ -42,10 +43,32 @@ class ApplicationHeartbeater(
         (Long, Long, Map[String, java.lang.Long], Map[String, java.lang.Long])),
     workerStatusTracker: WorkerStatusTracker,
     registeredShuffles: ConcurrentHashMap.KeySetView[Int, java.lang.Boolean],
-    cancelAllActiveStages: String => Unit) extends Logging {
+    cancelAllActiveStages: String => Unit,
+    clientMetrics: () => util.Map[String, ClientMetric] =
+      () => java.util.Collections.emptyMap[String, ClientMetric]()) extends Logging {
 
   private var stopped = false
   private val reviseLostShuffles = conf.reviseLostShufflesEnabled
+  private val finalHeartbeatTimeoutMs = conf.clientMetricsFinalHeartbeatTimeoutMs
+  private val appMetricLabels: util.Map[String, String] =
+    conf.clientMetricsAppLabels.asJava
+
+  if (conf.metricsSystemEnable && conf.clientMetricsEnabled && appMetricLabels.isEmpty) {
+    logWarning(
+      s"Client metrics are enabled ('${CelebornConf.CLIENT_METRICS_ENABLED.key}'=true) but " +
+        s"'${CelebornConf.CLIENT_METRICS_APP_LABELS.key}' is empty. Client metrics are only " +
+        "emitted in application heartbeats when at least one app label is set, so no client " +
+        "metrics will reach the master. Set app labels (e.g. env=prod) to enable emission.")
+  } else if (!conf.metricsSystemEnable && conf.clientMetricsEnabled) {
+    logWarning(
+      s"Client metrics are enabled ('${CelebornConf.CLIENT_METRICS_ENABLED.key}'=true) but " +
+        s"the metrics system is disabled ('${CelebornConf.METRICS_ENABLED.key}'=false), so no " +
+        "client metrics will reach the master. Set " +
+        s"'${CelebornConf.METRICS_ENABLED.key}'=true to enable emission.")
+  }
+
+  private val clientMetricsEnabled =
+    conf.metricsSystemEnable && conf.clientMetricsEnabled && !appMetricLabels.isEmpty
 
   // Use independent app heartbeat threads to avoid being blocked by other operations.
   private val appHeartbeatIntervalMs = conf.appHeartbeatIntervalMs
@@ -56,37 +79,15 @@ class ApplicationHeartbeater(
   private var appHeartbeat: ScheduledFuture[_] = _
 
   def start(): Unit = {
+    if (!conf.testAppHeartbeatEnabled) {
+      logInfo(s"Application heartbeat of $appId is disabled for test.")
+      return
+    }
     appHeartbeat = appHeartbeatHandlerThread.scheduleWithFixedDelay(
       new Runnable {
         override def run(): Unit = {
           try {
-            require(masterClient != null, "When sending a heartbeat, client shouldn't be null.")
-            val (
-              (tmpTotalWritten, tmpTotalFileCount),
-              (
-                tmpShuffleCount,
-                tmpApplicationCount,
-                tmpShuffleFallbackCounts,
-                tmpApplicationFallbackCounts)) = shuffleMetrics()
-            logInfo("Send app heartbeat with " +
-              s"written: ${Utils.bytesToString(tmpTotalWritten)}, file count: $tmpTotalFileCount, " +
-              s"shuffle count: $tmpShuffleCount, shuffle fallback counts: $tmpShuffleFallbackCounts, " +
-              s"application count: $tmpApplicationCount, application fallback counts: $tmpApplicationFallbackCounts")
-            // UserResourceConsumption and DiskInfo are eliminated from WorkerInfo
-            // during serialization of HeartbeatFromApplication
-            val appHeartbeat =
-              HeartbeatFromApplication(
-                appId,
-                tmpTotalWritten,
-                tmpTotalFileCount,
-                tmpShuffleCount,
-                tmpApplicationCount,
-                tmpShuffleFallbackCounts.asJava,
-                tmpApplicationFallbackCounts.asJava,
-                workerStatusTracker.getNeedCheckedWorkers().toList.asJava,
-                ZERO_UUID,
-                true)
-            val response = requestHeartbeat(appHeartbeat)
+            val response = sendHeartbeat()
             if (response.statusCode == StatusCode.SUCCESS) {
               logDebug("Successfully send app heartbeat.")
               workerStatusTracker.handleHeartbeatResponse(response)
@@ -131,6 +132,40 @@ class ApplicationHeartbeater(
       TimeUnit.MILLISECONDS)
   }
 
+  private def sendHeartbeat(terminal: Boolean = false): HeartbeatFromApplicationResponse = {
+    require(masterClient != null, "When sending a heartbeat, client shouldn't be null.")
+    val (
+      (tmpTotalWritten, tmpTotalFileCount),
+      (
+        tmpShuffleCount,
+        tmpApplicationCount,
+        tmpShuffleFallbackCounts,
+        tmpApplicationFallbackCounts)) = shuffleMetrics()
+    logInfo("Send app heartbeat with " +
+      s"written: ${Utils.bytesToString(tmpTotalWritten)}, file count: $tmpTotalFileCount, " +
+      s"shuffle count: $tmpShuffleCount, shuffle fallback counts: $tmpShuffleFallbackCounts, " +
+      s"application count: $tmpApplicationCount, application fallback counts: $tmpApplicationFallbackCounts")
+    // UserResourceConsumption and DiskInfo are eliminated from WorkerInfo
+    // during serialization of HeartbeatFromApplication
+    val appHeartbeat =
+      HeartbeatFromApplication(
+        appId,
+        tmpTotalWritten,
+        tmpTotalFileCount,
+        tmpShuffleCount,
+        tmpApplicationCount,
+        tmpShuffleFallbackCounts.asJava,
+        tmpApplicationFallbackCounts.asJava,
+        workerStatusTracker.getNeedCheckedWorkers().toList.asJava,
+        ZERO_UUID,
+        true,
+        if (appMetricLabels.isEmpty) java.util.Collections.emptyMap[String, ClientMetric]()
+        else clientMetrics(),
+        appMetricLabels,
+        terminal)
+    requestHeartbeat(appHeartbeat)
+  }
+
   private def requestHeartbeat(message: HeartbeatFromApplication)
       : HeartbeatFromApplicationResponse = {
     try {
@@ -163,6 +198,30 @@ class ApplicationHeartbeater(
     }
   }
 
+  private def sendFinalHeartbeat(): Unit = {
+    if (appHeartbeat == null || !clientMetricsEnabled) return
+    val finalHeartbeat =
+      appHeartbeatHandlerThread.submit(new Callable[HeartbeatFromApplicationResponse] {
+        override def call(): HeartbeatFromApplicationResponse = sendHeartbeat(terminal = true)
+      })
+    try {
+      val response = finalHeartbeat.get(finalHeartbeatTimeoutMs, TimeUnit.MILLISECONDS)
+      logInfo(s"Sent final app heartbeat of $appId with response status: ${response.statusCode}")
+    } catch {
+      case _: TimeoutException =>
+        finalHeartbeat.cancel(true)
+        logWarning(
+          s"Final app heartbeat of $appId not acknowledged within ${finalHeartbeatTimeoutMs}ms.")
+      case _: InterruptedException =>
+        finalHeartbeat.cancel(true)
+        Thread.currentThread().interrupt()
+        logWarning(s"Interrupted while waiting for final app heartbeat of $appId.")
+      case t: Throwable =>
+        finalHeartbeat.cancel(true)
+        logWarning("Failed to send final app heartbeat.", t)
+    }
+  }
+
   private def checkQuotaExceeds(response: CheckQuotaResponse): Unit = {
     if (conf.quotaInterruptShuffleEnabled && !response.isAvailable) {
       cancelAllActiveStages(
@@ -175,12 +234,20 @@ class ApplicationHeartbeater(
       if (!stopped) {
         // Stop appHeartbeat first
         logInfo(s"Stop Application heartbeat $appId")
-        appHeartbeat.cancel(true)
-        ThreadUtils.shutdown(appHeartbeatHandlerThread)
-        if (applicationUnregisterEnabled) {
-          unregisterApplication()
+        if (appHeartbeat != null) {
+          appHeartbeat.cancel(true)
         }
-        stopped = true
+        sendFinalHeartbeat()
+        val interrupted = Thread.interrupted()
+        try {
+          ThreadUtils.shutdown(appHeartbeatHandlerThread)
+          if (applicationUnregisterEnabled) {
+            unregisterApplication()
+          }
+          stopped = true
+        } finally {
+          if (interrupted) Thread.currentThread().interrupt()
+        }
       }
     }
   }

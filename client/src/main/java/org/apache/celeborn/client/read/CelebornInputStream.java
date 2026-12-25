@@ -39,6 +39,7 @@ import org.apache.celeborn.client.ClientUtils;
 import org.apache.celeborn.client.ShuffleClient;
 import org.apache.celeborn.client.compress.Decompressor;
 import org.apache.celeborn.client.read.checkpoint.PartitionReaderCheckpointMetadata;
+import org.apache.celeborn.client.security.CryptoHandler;
 import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.CommitMetadata;
 import org.apache.celeborn.common.exception.CelebornIOException;
@@ -48,6 +49,7 @@ import org.apache.celeborn.common.network.protocol.TransportMessage;
 import org.apache.celeborn.common.protocol.*;
 import org.apache.celeborn.common.unsafe.Platform;
 import org.apache.celeborn.common.util.ExceptionMaker;
+import org.apache.celeborn.common.util.ExceptionUtils;
 import org.apache.celeborn.common.util.Utils;
 import org.apache.celeborn.common.write.LocationPushFailedBatches;
 
@@ -74,7 +76,8 @@ public abstract class CelebornInputStream extends InputStream {
       int partitionId,
       ExceptionMaker exceptionMaker,
       MetricsCallback metricsCallback,
-      boolean needDecompress)
+      boolean needDecompress,
+      Optional<CryptoHandler> cryptoHandler)
       throws IOException {
     if (locations == null || locations.isEmpty()) {
       return emptyInputStream;
@@ -106,7 +109,8 @@ public abstract class CelebornInputStream extends InputStream {
             metricsCallback,
             needDecompress,
             startMapIndex,
-            endMapIndex);
+            endMapIndex,
+            cryptoHandler);
       } else {
         return new CelebornInputStreamImpl(
             conf,
@@ -131,7 +135,8 @@ public abstract class CelebornInputStream extends InputStream {
             metricsCallback,
             needDecompress,
             -1,
-            -1);
+            -1,
+            cryptoHandler);
       }
     }
   }
@@ -167,6 +172,62 @@ public abstract class CelebornInputStream extends InputStream {
 
   public abstract int partitionsRead();
 
+  static boolean shouldSkipLocation(
+      boolean rangeReadFilter, int startMapIndex, int endMapIndex, PartitionLocation location) {
+    if (!rangeReadFilter || endMapIndex == Integer.MAX_VALUE) {
+      return false;
+    }
+    RoaringBitmap bitmap = location.getMapIdBitMapIfPresent();
+    if (bitmap == null && location.hasPeer()) {
+      bitmap = location.getPeer().getMapIdBitMapIfPresent();
+    }
+    if (bitmap == null) {
+      // Missing filter metadata cannot prove that this location is irrelevant.
+      return false;
+    }
+    if (startMapIndex >= endMapIndex) {
+      return true;
+    }
+    if (startMapIndex >= 0) {
+      return !bitmap.intersects((long) startMapIndex, (long) endMapIndex);
+    }
+    // Preserve the previous unsigned-int behavior for unexpected negative map indexes.
+    for (int i = startMapIndex; i < endMapIndex; i++) {
+      if (bitmap.contains(i)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Whether {@code location} must not be read because its worker was excluded after a fetch
+   * failure. If its peer was excluded earlier, the location is tried again instead.
+   */
+  public static boolean isExcluded(
+      ConcurrentHashMap<String, Long> fetchExcludedWorkers,
+      long fetchExcludedWorkerExpireTimeout,
+      PartitionLocation location) {
+    Long timestamp = fetchExcludedWorkers.get(location.hostAndFetchPort());
+    if (timestamp == null) {
+      return false;
+    } else if (System.currentTimeMillis() - timestamp > fetchExcludedWorkerExpireTimeout) {
+      fetchExcludedWorkers.remove(location.hostAndFetchPort());
+      return false;
+    } else if (location.getPeer() != null) {
+      Long peerTimestamp = fetchExcludedWorkers.get(location.getPeer().hostAndFetchPort());
+      // To avoid both replicate locations is excluded, if peer add to excluded list earlier,
+      // change to try peer.
+      if (peerTimestamp == null || peerTimestamp < timestamp) {
+        return true;
+      } else {
+        return false;
+      }
+    } else {
+      return true;
+    }
+  }
+
   private static final class CelebornInputStreamImpl extends CelebornInputStream {
     private static final Random RAND = new Random();
 
@@ -188,6 +249,7 @@ public abstract class CelebornInputStream extends InputStream {
 
     private final Map<String, LocationPushFailedBatches> failedBatches;
 
+    private byte[] encryptedBuf;
     private byte[] compressedBuf;
     private byte[] rawDataBuf;
     private Decompressor decompressor;
@@ -223,6 +285,7 @@ public abstract class CelebornInputStream extends InputStream {
     private int shuffleId;
     private int partitionId;
     private ExceptionMaker exceptionMaker;
+    private Optional<CryptoHandler> cryptoHandler;
     private boolean closed = false;
     private boolean integrityChecked = false;
     private final CommitMetadata aggregatedActualCommitMetadata = new CommitMetadata();
@@ -250,7 +313,8 @@ public abstract class CelebornInputStream extends InputStream {
         MetricsCallback metricsCallback,
         boolean needDecompress,
         int numberOfSubPartitions,
-        int currentIndexOfSubPartition)
+        int currentIndexOfSubPartition,
+        Optional<CryptoHandler> cryptoHandler)
         throws IOException {
       this(
           conf,
@@ -275,7 +339,8 @@ public abstract class CelebornInputStream extends InputStream {
           metricsCallback,
           needDecompress,
           numberOfSubPartitions,
-          currentIndexOfSubPartition);
+          currentIndexOfSubPartition,
+          cryptoHandler);
     }
 
     CelebornInputStreamImpl(
@@ -301,7 +366,8 @@ public abstract class CelebornInputStream extends InputStream {
         MetricsCallback metricsCallback,
         boolean needDecompress,
         int numberOfSubPartitions,
-        int currentIndexOfSubPartition)
+        int currentIndexOfSubPartition,
+        Optional<CryptoHandler> cryptoHandler)
         throws IOException {
       this.conf = conf;
       this.clientFactory = clientFactory;
@@ -337,6 +403,7 @@ public abstract class CelebornInputStream extends InputStream {
       this.retryWaitMs = conf.networkIoRetryWaitMs(TransportModuleConstants.DATA_MODULE);
       this.callback = metricsCallback;
       this.exceptionMaker = exceptionMaker;
+      this.cryptoHandler = cryptoHandler;
       this.partitionId = partitionId;
       this.appShuffleId = appShuffleId;
       this.shuffleId = shuffleId;
@@ -351,22 +418,8 @@ public abstract class CelebornInputStream extends InputStream {
     }
 
     private boolean skipLocation(int startMapIndex, int endMapIndex, PartitionLocation location) {
-      if (!rangeReadFilter) {
-        return false;
-      }
-      if (endMapIndex == Integer.MAX_VALUE) {
-        return false;
-      }
-      RoaringBitmap bitmap = location.getMapIdBitMap();
-      if (bitmap == null && location.hasPeer()) {
-        bitmap = location.getPeer().getMapIdBitMap();
-      }
-      for (int i = startMapIndex; i < endMapIndex; i++) {
-        if (bitmap.contains(i)) {
-          return false;
-        }
-      }
-      return true;
+      return CelebornInputStream.shouldSkipLocation(
+          rangeReadFilter, startMapIndex, endMapIndex, location);
     }
 
     private Tuple2<PartitionLocation, PbStreamHandler> nextReadableLocation() {
@@ -418,24 +471,18 @@ public abstract class CelebornInputStream extends InputStream {
     }
 
     private boolean isExcluded(PartitionLocation location) {
-      Long timestamp = fetchExcludedWorkers.get(location.hostAndFetchPort());
-      if (timestamp == null) {
-        return false;
-      } else if (System.currentTimeMillis() - timestamp > fetchExcludedWorkerExpireTimeout) {
-        fetchExcludedWorkers.remove(location.hostAndFetchPort());
-        return false;
-      } else if (location.getPeer() != null) {
-        Long peerTimestamp = fetchExcludedWorkers.get(location.getPeer().hostAndFetchPort());
-        // To avoid both replicate locations is excluded, if peer add to excluded list earlier,
-        // change to try peer.
-        if (peerTimestamp == null || peerTimestamp < timestamp) {
-          return true;
-        } else {
-          return false;
-        }
-      } else {
-        return true;
-      }
+      return CelebornInputStream.isExcluded(
+          fetchExcludedWorkers, fetchExcludedWorkerExpireTimeout, location);
+    }
+
+    private static boolean isInterruption(Throwable throwable) {
+      return Thread.currentThread().isInterrupted()
+          || ExceptionUtils.findInterruptedException(throwable) != null;
+    }
+
+    private static IOException interruptedIOException(Exception exception) {
+      Thread.currentThread().interrupt();
+      return ExceptionUtils.wrapThrowableToIOException(exception);
     }
 
     private PartitionReader createReaderWithRetry(
@@ -464,6 +511,9 @@ public abstract class CelebornInputStream extends InputStream {
                   checkpointMetadata);
           return reader;
         } catch (Exception e) {
+          if (isInterruption(e)) {
+            throw interruptedIOException(e);
+          }
           lastException = e;
           shuffleClient.excludeFailedFetchLocation(location.hostAndFetchPort(), e);
           fetchChunkRetryCnt++;
@@ -493,6 +543,9 @@ public abstract class CelebornInputStream extends InputStream {
                             .toByteArray());
                 client.sendRpc(bufferStreamEnd.toByteBuffer());
               } catch (InterruptedException | IOException | RuntimeException ex) {
+                if (isInterruption(ex)) {
+                  throw interruptedIOException(ex);
+                }
                 logger.warn(
                     "Close {} stream {} failed",
                     location.hostAndFetchPort(),
@@ -528,6 +581,15 @@ public abstract class CelebornInputStream extends InputStream {
           }
           return currentReader.next();
         } catch (Exception e) {
+          if (isInterruption(e)) {
+            IOException interrupted = interruptedIOException(e);
+            try {
+              currentReader.close();
+            } catch (RuntimeException closeException) {
+              interrupted.addSuppressed(closeException);
+            }
+            throw interrupted;
+          }
           shuffleClient.excludeFailedFetchLocation(
               currentReader.getLocation().hostAndFetchPort(), e);
           fetchChunkRetryCnt++;
@@ -730,6 +792,7 @@ public abstract class CelebornInputStream extends InputStream {
 
         compressedBuf = null;
         rawDataBuf = null;
+        encryptedBuf = null;
         batchesRead = null;
         locations = null;
         attempts = null;
@@ -790,9 +853,15 @@ public abstract class CelebornInputStream extends InputStream {
 
     private void init() {
       int bufferSize = conf.clientFetchBufferSize();
+      int headerLen = shouldDecompress ? Decompressor.getCompressionHeaderLength(conf) : 0;
 
+      if (cryptoHandler.isPresent()) {
+        // Pre-size to include the crypto overhead (e.g. SparkCryptoHandler adds a 4-byte length
+        // prefix and a 16-byte IV = 20 bytes) so the buffer is large enough for the first batch
+        // without an immediate reallocation.
+        encryptedBuf = new byte[bufferSize + headerLen + 64];
+      }
       if (shouldDecompress) {
-        int headerLen = Decompressor.getCompressionHeaderLength(conf);
         bufferSize += headerLen;
         compressedBuf = new byte[bufferSize];
         decompressor = Decompressor.getDecompressor(conf);
@@ -823,65 +892,104 @@ public abstract class CelebornInputStream extends InputStream {
           int batchId = Platform.getInt(sizeBuf, Platform.BYTE_ARRAY_OFFSET + 8);
           int size = Platform.getInt(sizeBuf, Platform.BYTE_ARRAY_OFFSET + 12);
 
-          if (shouldDecompress) {
+          // encryptedSize is the on-wire byte count (used for metrics); size will be
+          // reassigned to the decrypted length after decryption.
+          int encryptedSize = size;
+
+          // Perform dedup/stale-attempt checks before decrypting to avoid paying the
+          // crypto cost for batches that will be discarded anyway.
+          if (attemptId != attempts[mapId]) {
+            currentChunk.skipBytes(size);
+            continue;
+          }
+          if (readSkewPartitionWithoutMapRange) {
+            LocationPushFailedBatches locationPushFailedBatches =
+                this.failedBatches.get(currentReader.getLocation().getUniqueId());
+            if (null != locationPushFailedBatches) {
+              if (locationPushFailedBatches.contains(mapId, attemptId, batchId)) {
+                logger.warn(
+                    "Skip duplicated batch: mapId={}, attemptId={}, batchId={}",
+                    mapId,
+                    attemptId,
+                    batchId);
+                currentChunk.skipBytes(size);
+                continue;
+              }
+            }
+          }
+          Set<Integer> batchSet = batchesRead.computeIfAbsent(mapId, k -> new HashSet<>());
+          if (batchSet.contains(batchId)) {
+            callback.incDuplicateBytesRead(BATCH_HEADER_SIZE + encryptedSize);
+            logger.debug(
+                "Skip duplicated batch: mapId {}, attemptId {}, batchId {}.",
+                mapId,
+                attemptId,
+                batchId);
+            currentChunk.skipBytes(size);
+            continue;
+          }
+
+          // Batch is unique and from the correct attempt — now read and optionally decrypt.
+          if (cryptoHandler.isPresent()) {
+            if (size > encryptedBuf.length) {
+              encryptedBuf = new byte[size];
+            }
+            currentChunk.readBytes(encryptedBuf, 0, size);
+            byte[] decrypted = cryptoHandler.get().decrypt(encryptedBuf, 0, size);
+            if (logger.isDebugEnabled()) {
+              logger.debug(
+                  "Decrypted shuffle data for shuffle {} partition {}: {} bytes -> {} bytes.",
+                  shuffleId,
+                  partitionId,
+                  size,
+                  decrypted.length);
+            }
+            size = decrypted.length;
+            if (shouldDecompress) {
+              if (decrypted.length < Decompressor.getCompressionHeaderLength(conf)) {
+                throw new IOException(
+                    "Decrypted batch too short to contain compression header: "
+                        + decrypted.length
+                        + " bytes (shuffleId="
+                        + shuffleId
+                        + ", partitionId="
+                        + partitionId
+                        + ")");
+              }
+              compressedBuf = decrypted;
+            } else {
+              rawDataBuf = decrypted;
+            }
+          } else if (shouldDecompress) {
             if (size > compressedBuf.length) {
               compressedBuf = new byte[size];
             }
-
             currentChunk.readBytes(compressedBuf, 0, size);
           } else {
             if (size > rawDataBuf.length) {
               rawDataBuf = new byte[size];
             }
-
             currentChunk.readBytes(rawDataBuf, 0, size);
           }
 
-          // de-duplicate
-          if (attemptId == attempts[mapId]) {
-            if (readSkewPartitionWithoutMapRange) {
-              LocationPushFailedBatches locationPushFailedBatches =
-                  this.failedBatches.get(currentReader.getLocation().getUniqueId());
-              if (null != locationPushFailedBatches) {
-                if (locationPushFailedBatches.contains(mapId, attemptId, batchId)) {
-                  logger.warn(
-                      "Skip duplicated batch: mapId={}, attemptId={}, batchId={}",
-                      mapId,
-                      attemptId,
-                      batchId);
-                  continue;
-                }
-              }
+          batchSet.add(batchId);
+          callback.incBytesRead(BATCH_HEADER_SIZE + encryptedSize);
+          if (shouldDecompress) {
+            // decompress data
+            int originalLength = decompressor.getOriginalLen(compressedBuf);
+            if (rawDataBuf.length < originalLength) {
+              rawDataBuf = new byte[originalLength];
             }
-            Set<Integer> batchSet = batchesRead.computeIfAbsent(mapId, k -> new HashSet<>());
-            if (!batchSet.contains(batchId)) {
-              batchSet.add(batchId);
-              callback.incBytesRead(BATCH_HEADER_SIZE + size);
-              if (shouldDecompress) {
-                // decompress data
-                int originalLength = decompressor.getOriginalLen(compressedBuf);
-                if (rawDataBuf.length < originalLength) {
-                  rawDataBuf = new byte[originalLength];
-                }
-                limit = decompressor.decompress(compressedBuf, rawDataBuf, 0);
-              } else {
-                limit = size;
-              }
-              if (shuffleIntegrityCheckEnabled) {
-                aggregatedActualCommitMetadata.addDataWithOffsetAndLength(rawDataBuf, 0, limit);
-              }
-              position = 0;
-              hasData = true;
-              break;
-            } else {
-              callback.incDuplicateBytesRead(BATCH_HEADER_SIZE + size);
-              logger.debug(
-                  "Skip duplicated batch: mapId {}, attemptId {}, batchId {}.",
-                  mapId,
-                  attemptId,
-                  batchId);
-            }
+            limit = decompressor.decompress(compressedBuf, rawDataBuf, 0);
+          } else {
+            limit = size;
           }
+          if (shuffleIntegrityCheckEnabled) {
+            aggregatedActualCommitMetadata.addDataWithOffsetAndLength(rawDataBuf, 0, limit);
+          }
+          position = 0;
+          hasData = true;
+          break;
         }
 
         if (!hasData) {
@@ -890,6 +998,9 @@ public abstract class CelebornInputStream extends InputStream {
         }
         return hasData;
       } catch (LZ4Exception | ZstdException | IOException e) {
+        if (isInterruption(e)) {
+          throw interruptedIOException(e);
+        }
         logger.error(
             "Failed to fill buffer from chunk. AppShuffleId {}, shuffleId {}, partitionId {}, location {}",
             appShuffleId,
@@ -906,18 +1017,29 @@ public abstract class CelebornInputStream extends InputStream {
         if (exceptionMaker != null) {
           if (shuffleClient.reportShuffleFetchFailure(appShuffleId, shuffleId, taskId)) {
             /*
-             * [[ExceptionMaker.makeException]], for spark applications with celeborn.client.spark.stageRerun.enabled enabled will result in creating
+             * [[ExceptionMaker.makeFetchFailureException]], for spark applications with celeborn.client.spark.stageRerun.enabled enabled will result in creating
              * a FetchFailedException; and that will make the TaskContext as failed with shuffle fetch issues - see SPARK-19276 for more.
              * Given this, Celeborn can wrap the FetchFailedException with our CelebornIOException
              */
+            String workerHost =
+                Optional.ofNullable(currentReader)
+                    .map(
+                        r ->
+                            Optional.ofNullable(r.getLocation())
+                                .map(l -> l.getHost())
+                                .orElse("unknown"))
+                    .orElse("unknown");
             ioe =
                 new CelebornIOException(
                     exceptionMaker.makeFetchFailureException(
-                        appShuffleId, shuffleId, partitionId, e));
+                        appShuffleId, shuffleId, partitionId, workerHost, e));
           }
         }
         throw ioe;
       } catch (Exception e) {
+        if (isInterruption(e)) {
+          throw interruptedIOException(e);
+        }
         logger.error(
             "Failed to fill buffer from chunk. AppShuffleId {}, shuffleId {}, partitionId {}, location {}",
             appShuffleId,

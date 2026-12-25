@@ -24,6 +24,7 @@ import java.io.ObjectOutputStream;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -66,6 +67,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.client.ShuffleClient;
+import org.apache.celeborn.client.security.CryptoHandler;
 import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.exception.CelebornIOException;
 import org.apache.celeborn.common.exception.CelebornRuntimeException;
@@ -282,7 +284,8 @@ public class SparkUtils {
                 TaskContext.class,
                 CelebornConf.class,
                 ShuffleReadMetricsReporter.class,
-                ExecutorShuffleIdTracker.class)
+                ExecutorShuffleIdTracker.class,
+                Optional.class)
             .build();
   }
 
@@ -295,7 +298,8 @@ public class SparkUtils {
       TaskContext context,
       CelebornConf conf,
       ShuffleReadMetricsReporter metrics,
-      ExecutorShuffleIdTracker shuffleIdTracker) {
+      ExecutorShuffleIdTracker shuffleIdTracker,
+      Optional<CryptoHandler> cryptoHandler) {
     return ColumnarShuffleReaderConstructorHolder.INSTANCE.invoke(
         null,
         handle,
@@ -306,7 +310,8 @@ public class SparkUtils {
         context,
         conf,
         metrics,
-        shuffleIdTracker);
+        shuffleIdTracker,
+        cryptoHandler);
   }
 
   // Added in SPARK-32920, for Spark 3.2 and above
@@ -565,6 +570,26 @@ public class SparkUtils {
     }
   }
 
+  /** Lives in the spark-3-ui module, referenced here by class name. */
+  private static final String CELEBORN_PLUGIN_CLASS_NAME =
+      "org.apache.spark.shuffle.celeborn.CelebornPlugin";
+
+  /** Whether the app opted in to the Celeborn UI extension via its plugin configuration. */
+  public static boolean isCelebornPluginEnabled(SparkConf conf) {
+    String[] keys = {"spark.plugins", "spark.plugins.defaultList"};
+    for (String key : keys) {
+      String value = conf.get(key, null);
+      if (value != null) {
+        for (String plugin : value.split(",")) {
+          if (plugin.trim().equals(CELEBORN_PLUGIN_CLASS_NAME)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
   /**
    * Lazy holder for isCelebornSkewedShuffle method. The method is initialized only when this class
    * is first accessed, ensuring lazy loading without explicit synchronization.
@@ -597,6 +622,19 @@ public class SparkUtils {
   @VisibleForTesting
   public static Map<Integer, Tuple2<Broadcast<TransportMessage>, byte[]>>
       getReducerFileGroupResponseBroadcasts = JavaUtils.newConcurrentHashMap();
+
+  /** The serialized handle of the shuffle's existing broadcast, or null if it has none. */
+  public static byte[] getCachedSerializedGetReducerFileGroupResponse(Integer shuffleId) {
+    return shuffleBroadcastLock.withLock(
+        shuffleId,
+        () -> {
+          Tuple2<Broadcast<TransportMessage>, byte[]> cachedSerializeGetReducerFileGroupResponse =
+              getReducerFileGroupResponseBroadcasts.get(shuffleId);
+          return cachedSerializeGetReducerFileGroupResponse != null
+              ? cachedSerializeGetReducerFileGroupResponse._2
+              : null;
+        });
+  }
 
   public static byte[] serializeGetReducerFileGroupResponse(
       Integer shuffleId, GetReducerFileGroupResponse response) {

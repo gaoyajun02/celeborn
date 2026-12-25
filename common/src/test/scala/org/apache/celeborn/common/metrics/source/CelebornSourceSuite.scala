@@ -17,13 +17,65 @@
 
 package org.apache.celeborn.common.metrics.source
 
+import java.util.concurrent.{CyclicBarrier, TimeUnit}
+
+import scala.collection.JavaConverters._
+
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.common.CelebornConf
 
 class CelebornSourceSuite extends CelebornFunSuite {
 
+  private class TestSource extends AbstractSource(new CelebornConf(), Role.MASTER) {
+    override def sourceName: String = "testSource"
+
+    def updateGauge(
+        name: String,
+        labels: Map[String, String],
+        appId: String,
+        value: Long): Unit =
+      addOrUpdateGaugeForApp(name, labels, appId, value)
+
+    def removeApp(appId: String): Unit = removeAppFromMetrics(appId)
+
+    def trackedGaugeCount: Int = namedGaugesWithDetails.size()
+  }
+
+  private def hasLabels(
+      actual: Map[String, String],
+      expected: Map[String, String]): Boolean =
+    expected.forall { case (key, value) => actual.get(key).contains(value) }
+
+  private def gaugeValue(
+      source: AbstractSource,
+      labels: Map[String, String],
+      name: String): Option[Long] =
+    source.gauges()
+      .find(g => g.name == name && hasLabels(g.labels, labels))
+      .map(_.gauge.getValue.asInstanceOf[Number].longValue())
+
   test("test histogram") {
     val conf = new CelebornConf()
+
+    val mockSource = new AbstractSource(conf, Role.WORKER) {
+      override def sourceName: String = "mockSource"
+    }
+    val histogram = "abc"
+    mockSource.addHistogram(histogram)
+    // a histogram without customized labels stays exposed under the bare name in the
+    // Dropwizard registry, so CsvSink/JmxSink keep finding it under its historical name
+    assert(mockSource.metricRegistry.getMetrics.containsKey(histogram))
+    for (i <- 1 to 100) {
+      mockSource.updateHistogram(histogram, 10)
+    }
+    val res = mockSource.getMetrics
+
+    assert(res.contains("metrics_abc_Count"))
+  }
+
+  test("test customized metrics prefix") {
+    val conf = new CelebornConf()
+    conf.set(CelebornConf.METRICS_PREFIX.key, "celeborn")
 
     val mockSource = new AbstractSource(conf, Role.WORKER) {
       override def sourceName: String = "mockSource"
@@ -35,7 +87,47 @@ class CelebornSourceSuite extends CelebornFunSuite {
     }
     val res = mockSource.getMetrics
 
-    assert(res.contains("metrics_abc_Count"))
+    assert(res.contains("celeborn_abc_Count"))
+    assert(!res.contains("metrics_abc_Count"))
+  }
+
+  test("test invalid metrics prefix") {
+    Seq("team-prod", "1celeborn", "celeborn.metrics", "").foreach { prefix =>
+      val conf = new CelebornConf()
+      conf.set(CelebornConf.METRICS_PREFIX.key, prefix)
+      val error = intercept[IllegalArgumentException] {
+        new AbstractSource(conf, Role.WORKER) {
+          override def sourceName: String = "mockSource"
+        }
+      }
+      assert(error.getMessage.contains(CelebornConf.METRICS_PREFIX.key))
+    }
+  }
+
+  test("test histogram with customized label") {
+    val conf = new CelebornConf()
+    val mockSource = new AbstractSource(conf, Role.WORKER) {
+      override def sourceName: String = "mockSource"
+    }
+    val histogram = "PartitionFileSize"
+    val disk1 = Map("disk" -> "disk1")
+    val disk2 = Map("disk" -> "disk2")
+    mockSource.addHistogram(histogram, disk1)
+    mockSource.addHistogram(histogram, disk2)
+    mockSource.updateHistogram(histogram, disk1, 10)
+    mockSource.updateHistogram(histogram, disk2, 100)
+
+    val res = mockSource.getMetrics
+    val maxPerDisk = """metrics_PartitionFileSize_Max\{disk="(disk\d)".*\} (\d+)""".r
+      .findAllMatchIn(res).map(m => m.group(1) -> m.group(2).toLong).toMap
+    // each labeled histogram owns its own reservoir instead of sharing a single one
+    assert(maxPerDisk("disk1") == 10)
+    assert(maxPerDisk("disk2") == 100)
+    assert(mockSource.getAllMetricsNum == 2)
+    // labeled variants register under the label-aware key in the Dropwizard registry
+    val registryKeys = mockSource.metricRegistry.getMetrics.keySet.asScala
+    assert(registryKeys.exists(k => k.startsWith(histogram) && k.contains("""disk="disk1"""")))
+    assert(registryKeys.exists(k => k.startsWith(histogram) && k.contains("""disk="disk2"""")))
   }
 
   test("test getMetrics with customized label") {
@@ -132,5 +224,69 @@ class CelebornSourceSuite extends CelebornFunSuite {
     val instance = source.instanceLabel("instance")
     assert(metrics.contains(
       s"""metrics_Counter_Count{instance="$instance",role="Master",user="metric"} 2"""))
+  }
+
+  test("dynamic app gauge reuses existing gauge registration and updates value") {
+    val source = new TestSource()
+    val labels = Map("user" -> "metric")
+
+    source.updateGauge("DynamicGauge", labels, "app-1", 1L)
+    source.updateGauge("DynamicGauge", labels, "app-1", 42L)
+
+    assert(source.trackedGaugeCount == 1)
+    assert(source.gauges().count(g => g.name == "DynamicGauge" && hasLabels(g.labels, labels)) == 1)
+    assert(gaugeValue(source, labels, "DynamicGauge").contains(42L))
+    assert(source.getMetrics.contains("""metrics_DynamicGauge_Value"""))
+    assert(source.getMetrics.contains("""user="metric""""))
+  }
+
+  test("dynamic app gauges are removed only after all contributing apps are removed") {
+    val source = new TestSource()
+    val labels = Map("user" -> "metric")
+
+    source.updateGauge("DynamicGauge", labels, "app-1", 1L)
+    source.updateGauge("DynamicGauge", labels, "app-2", 2L)
+
+    source.removeApp("app-1")
+
+    assert(source.trackedGaugeCount == 1)
+    assert(gaugeValue(source, labels, "DynamicGauge").contains(2L))
+
+    source.removeApp("app-2")
+
+    assert(source.trackedGaugeCount == 0)
+    assert(gaugeValue(source, labels, "DynamicGauge").isEmpty)
+    assert(!source.gaugeExists("DynamicGauge", labels))
+  }
+
+  test("concurrent add and remove do not orphan a live app's gauge value") {
+    for (_ <- 1 to 50) {
+      val source = new TestSource()
+      val labels = Map("user" -> "metric")
+      val barrier = new CyclicBarrier(2)
+
+      source.updateGauge("G", labels, "app-A", 10L)
+
+      val remover = new Thread(() => {
+        barrier.await(5, TimeUnit.SECONDS)
+        source.removeApp("app-A")
+      })
+      val adder = new Thread(() => {
+        barrier.await(5, TimeUnit.SECONDS)
+        source.updateGauge("G", labels, "app-B", 20L)
+      })
+
+      remover.start()
+      adder.start()
+      remover.join(5000)
+      adder.join(5000)
+
+      assert(
+        source.trackedGaugeCount == 1,
+        "app-B is live so the gauge must still be tracked")
+      assert(
+        gaugeValue(source, labels, "G").contains(20L),
+        "app-B's value must be visible in the gauge")
+    }
   }
 }

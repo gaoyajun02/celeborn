@@ -41,12 +41,12 @@ Celeborn Worker's slot count is decided by `total usable disk size / average shu
 Celeborn worker's slot count decreases when a partition is allocated and increments when a partition is freed.
 
 ## Build
-1. Celeborn supports Spark 3.0/3.1/3.2/3.3/3.4/3.5/4.0, Flink 1.18/1.19/1.20/2.0/2.1/2.2 and Hadoop MapReduce 3.
+1. Celeborn supports Spark 3.0/3.1/3.2/3.3/3.4/3.5/4.0/4.1/4.2, Flink 1.18/1.19/1.20/2.0/2.1/2.2/2.3 and Hadoop MapReduce 3.
 2. Celeborn tested under Scala 2.11/2.12/2.13 and Java 8/11/17 environment.
 
 Build Celeborn via `make-distribution.sh`:
 ```shell
-./build/make-distribution.sh -Pspark-3.0/-Pspark-3.1/-Pspark-3.2/-Pspark-3.3/-Pspark-3.4/-Pspark-3.5/-Pspark-4.0/-Pspark-4.1/-Pflink-1.18/-Pflink-1.19/-Pflink-1.20/-Pflink-2.0/-Pflink-2.1/-Pflink-2.2/-Pmr
+./build/make-distribution.sh -Pspark-3.0/-Pspark-3.1/-Pspark-3.2/-Pspark-3.3/-Pspark-3.4/-Pspark-3.5/-Pspark-4.0/-Pspark-4.1/-Pspark-4.2/-Pflink-1.18/-Pflink-1.19/-Pflink-1.20/-Pflink-2.0/-Pflink-2.1/-Pflink-2.2/-Pflink-2.3/-Pmr
 ```
 
 Package `apache-celeborn-${project.version}-bin.tgz` will be generated.
@@ -63,12 +63,14 @@ Package `apache-celeborn-${project.version}-bin.tgz` will be generated.
 | Spark 3.5  | &#x274C;          | &#10004;          | &#10004;           | &#10004;           | &#10004;          | &#10004;           | &#10004;           |
 | Spark 4.0  | &#x274C;          | &#x274C;          | &#x274C;           | &#x274C;           | &#x274C;          | &#x274C;           | &#10004;           |
 | Spark 4.1  | &#x274C;          | &#x274C;          | &#x274C;           | &#x274C;           | &#x274C;          | &#x274C;           | &#10004;           |
+| Spark 4.2  | &#x274C;          | &#x274C;          | &#x274C;           | &#x274C;           | &#x274C;          | &#x274C;           | &#10004;           |
 | Flink 1.18 | &#x274C;          | &#10004;          | &#10004;           | &#x274C;           | &#x274C;          | &#x274C;           | &#x274C;           |
 | Flink 1.19 | &#x274C;          | &#10004;          | &#10004;           | &#x274C;           | &#x274C;          | &#x274C;           | &#x274C;           |
 | Flink 1.20 | &#x274C;          | &#10004;          | &#10004;           | &#x274C;           | &#x274C;          | &#x274C;           | &#x274C;           |
 | Flink 2.0  | &#x274C;          | &#x274C;          | &#10004;           | &#10004;           | &#x274C;          | &#10004;           | &#10004;           |
 | Flink 2.1  | &#x274C;          | &#x274C;          | &#10004;           | &#10004;           | &#x274C;          | &#10004;           | &#10004;           |
 | Flink 2.2  | &#x274C;          | &#x274C;          | &#10004;           | &#10004;           | &#x274C;          | &#10004;           | &#10004;           |
+| Flink 2.3  | &#x274C;          | &#x274C;          | &#10004;           | &#10004;           | &#x274C;          | &#10004;           | &#10004;           |
 
 To compile for Spark 3.5 with Java21,  please use the following command
 ```shell
@@ -96,6 +98,11 @@ To build Celeborn with AWS S3 support MPU, please use the following command
 To build Celeborn with Aliyun OSS support MPU, please use the following command
 ```shell
 ./build/make-distribution.sh --sbt-enabled -Pspark-3.4 -Pjdk-8 -Paliyun
+```
+
+To build Celeborn with Azure Data Lake Storage Gen2 (`abfs://` / `abfss://`) support, please use the following command
+```shell
+./build/make-distribution.sh --sbt-enabled -Pspark-3.4 -Pjdk-8 -Pazure
 ```
 
 ### Package Details
@@ -272,6 +279,35 @@ celeborn.storage.oss.secret.key <oss_secret_key>
 celeborn.storage.oss.endpoint oss-cn-<region>[-internal].aliyuncs.com
 ```
 
+Shuffle ADLS Gen2 storage related configurations (requires a distribution built with `-Pazure`):
+```properties
+# ADLS Gen2 is accessed through the Hadoop ABFS connector, so it uses the HDFS storage type.
+# The storage account must have hierarchical namespace enabled.
+celeborn.storage.availableTypes HDFS
+celeborn.storage.hdfs.dir abfss://<container>@<account>.dfs.core.windows.net/<path>
+# Authentication, any `fs.azure.*` option of hadoop-azure can be passed with the `celeborn.hadoop.` prefix.
+# Managed identity (recommended, no secret in the configuration):
+celeborn.hadoop.fs.azure.account.auth.type.<account>.dfs.core.windows.net OAuth
+celeborn.hadoop.fs.azure.account.oauth.provider.type.<account>.dfs.core.windows.net org.apache.hadoop.fs.azurebfs.oauth2.MsiTokenProvider
+# Or a shared key stored in a Hadoop credential provider (`hadoop credential create fs.azure.account.key.<account>.dfs.core.windows.net -provider <provider_uri>`).
+# Do not set `fs.azure.account.key.*` directly: the default Celeborn and Spark redaction rules do not mask it.
+# celeborn.hadoop.hadoop.security.credential.provider.path <provider_uri, e.g. jceks://file/etc/celeborn/abfs.jceks>
+# Creating a file on ADLS takes a network round trip, so creating writers in parallel is recommended:
+celeborn.worker.writer.create.parallel.enabled true
+```
+
+Notes for ADLS Gen2:
+- Only `abfs://` / `abfss://` are supported. `wasb://` / `wasbs://` paths are accepted by the configuration, but the
+  legacy WASB connector does not support `append` unless `fs.azure.enable.append.support` is set, so flushes fail.
+- hadoop-azure buffers writes on local disk by default (`fs.azure.data.blocks.buffer=disk`, directory set by
+  `fs.azure.buffer.dir`), so workers still need some local scratch space even when ADLS is the only storage.
+- ABFS retries failed requests up to 30 times with backoff of up to 30 seconds (`fs.azure.io.retry.max.retries`,
+  `fs.azure.io.retry.max.backoff.interval`). Keep Celeborn RPC timeouts in line with these, or lower the retry settings.
+- Each append to ADLS has a much higher latency than a local disk write, so the default HDFS flushers may not drain pushed
+  data fast enough: off-heap memory fills up and workers get excluded for high workload. Raise
+  `celeborn.worker.flusher.hdfs.threads` (default `8`) and `celeborn.worker.flusher.hdfs.buffer.size` (default `4m`)
+  well above their defaults, for example `64` and `8m`.
+
 #### Deploy Celeborn on K8S
 Please refer to our [website](https://celeborn.apache.org/docs/latest/deploy_on_k8s/)
 
@@ -295,7 +331,7 @@ spark.shuffle.service.enabled false
 
 # options: hash, sort
 # Hash shuffle writer use (partition count) * (celeborn.push.buffer.max.size) * (spark.executor.cores) memory.
-# Sort shuffle writer uses less memory than hash shuffle writer, if your shuffle partition count is large, try to use sort hash writer.  
+# Sort shuffle writer uses less memory than hash shuffle writer, if your shuffle partition count is large, try to use sort shuffle writer.
 spark.celeborn.client.spark.shuffle.writer hash
 
 # We recommend setting `spark.celeborn.client.push.replicate.enabled` to true to enable server-side data replication
@@ -318,13 +354,26 @@ spark.sql.adaptive.skewJoin.enabled true
 # Support Spark Dynamic Resource Allocation
 # Required Spark version >= 3.5.0
 spark.shuffle.sort.io.plugin.class org.apache.spark.shuffle.celeborn.CelebornShuffleDataIO
-# Required Spark version >= 3.4.0, highly recommended to disable
-spark.dynamicAllocation.shuffleTracking.enabled false
+# Available since Spark 3.0; enabled by default since Spark 3.4.
+# With AUTO (default) or ALWAYS fallback, keep tracking enabled to protect local-disk shuffle data.
+spark.dynamicAllocation.shuffleTracking.enabled true
 
 # Support ShuffleManager when defined in user jars
 # Required Spark version < 4.0.0 or without SPARK-45762, highly recommended to false for ShuffleManager in user-defined jar specified by --jars or spark.jars
 spark.executor.userClassPathFirst false
 ```
+
+With DRA enabled, `AUTO` and `ALWAYS` fallback policies require shuffle tracking unless an external
+shuffle service or Spark shuffle decommissioning is configured. Shuffle decommissioning requires
+`spark.decommission.enabled=true` and `spark.storage.decommission.shuffleBlocks.enabled=true`;
+also enable `spark.storage.decommission.enabled` to migrate stored blocks.
+To keep all shuffle data on Celeborn, set `spark.celeborn.client.spark.shuffle.fallback.policy=NEVER`.
+With `NEVER`, the application fails rather than falling back when Celeborn cannot serve a shuffle.
+Shuffle tracking can then be disabled to release idle executors promptly, but only when Spark's
+dynamic allocation check still passes without it: either use Spark 3.5 or later with
+`spark.shuffle.sort.io.plugin.class=org.apache.spark.shuffle.celeborn.CelebornShuffleDataIO`, or
+enable Spark shuffle decommissioning as described above. Otherwise, for example on Spark 3.4 without
+an external shuffle service or shuffle decommissioning, Spark rejects dynamic allocation at startup.
 
 Shuffle OSS storage related configurations:
 ```properties
@@ -336,6 +385,21 @@ spark.celeborn.storage.oss.secret.key <oss_secret_key>
 spark.celeborn.storage.oss.endpoint oss-cn-<region>[-internal].aliyuncs.com
 ```
 
+Shuffle ADLS Gen2 storage related configurations:
+```properties
+# Shuffle readers fetch data directly from ADLS, so the `hadoop-azure` jar matching Spark's Hadoop version
+# (and its `azure-storage` dependency) must be on the Spark classpath.
+spark.celeborn.storage.availableTypes HDFS
+spark.celeborn.storage.hdfs.dir abfss://<container>@<account>.dfs.core.windows.net/<path>
+# Managed identity (recommended, no secret in the configuration):
+spark.celeborn.hadoop.fs.azure.account.auth.type.<account>.dfs.core.windows.net OAuth
+spark.celeborn.hadoop.fs.azure.account.oauth.provider.type.<account>.dfs.core.windows.net org.apache.hadoop.fs.azurebfs.oauth2.MsiTokenProvider
+# Or keep the shared key in a Hadoop credential provider instead of the Spark configuration:
+# spark.celeborn.hadoop.hadoop.security.credential.provider.path <provider_uri>
+# Recommended during evaluation: fail fast instead of silently falling back to Spark's built-in shuffle.
+spark.celeborn.client.spark.shuffle.fallback.policy NEVER
+```
+
 ### Deploy Flink client
 
 **Important: Only Flink batch jobs are supported for now. Due to the Shuffle Service in Flink is cluster-granularity, if you want to use Celeborn in a session cluster, it will not be able to submit both streaming and batch job to the same cluster. We plan to get rid of this restriction for Hybrid Shuffle mode in a future release.**
@@ -343,7 +407,7 @@ spark.celeborn.storage.oss.endpoint oss-cn-<region>[-internal].aliyuncs.com
 Copy `$CELEBORN_HOME/flink/*.jar` to `$FLINK_HOME/lib/`.
 
 #### Flink Configuration
-Celeborn supports two Flink integration strategies: remote shuffle service (since Flink 1.16) and [hybrid shuffle](https://nightlies.apache.org/flink/flink-docs-stable/docs/ops/batch/batch_shuffle/#hybrid-shuffle) (since Flink 1.20).
+Celeborn supports two Flink integration strategies: remote shuffle service (since Flink 1.18) and [hybrid shuffle](https://nightlies.apache.org/flink/flink-docs-stable/docs/ops/batch/batch_shuffle/#hybrid-shuffle) (since Flink 1.20).
 
 To use Celeborn, you can choose one of them and add the following Flink configurations.
 
@@ -434,7 +498,6 @@ Check [SPARK-42689](https://issues.apache.org/jira/browse/SPARK-42689) and [CELE
 for more details.
 
 For Spark versions < 3.5.0, we provide a patch to enable users to use Spark with DRA and Celeborn.
-- For Spark 2.x check [Spark2 Patch](assets/spark-patch/Celeborn_Dynamic_Allocation_spark2.patch).
 - For Spark 3.0 check [Spark3.0 Patch](assets/spark-patch/Celeborn_Dynamic_Allocation_spark3_0.patch).
 - For Spark 3.1 check [Spark3.1 Patch](assets/spark-patch/Celeborn_Dynamic_Allocation_spark3_1.patch).
 - For Spark 3.2 check [Spark3.2 Patch](assets/spark-patch/Celeborn_Dynamic_Allocation_spark3_2.patch).

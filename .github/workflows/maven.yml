@@ -18,6 +18,28 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Source distributions have no .git directory; verify they still build via
+  # the revisionOnScmFailure fallback.
+  source-archive:
+    runs-on: ubuntu-22.04
+    steps:
+    - uses: actions/checkout@v4
+    - name: Setup JDK 8
+      uses: actions/setup-java@v4
+      with:
+        distribution: zulu
+        java-version: 8
+        cache: maven
+        check-latest: false
+    - name: Build from source archive without git metadata
+      run: |
+        mkdir -p /tmp/src-archive
+        git archive HEAD | tar -x -C /tmp/src-archive
+        cd /tmp/src-archive
+        build/mvn -pl common -am -DskipTests package
+        grep -q 'REVISION = "N/A"' \
+          common/target/generated-sources/java-templates/org/apache/celeborn/ProjectConstants.java
+
   service:
     runs-on: ubuntu-22.04
     strategy:
@@ -36,6 +58,12 @@ jobs:
         java-version: ${{ matrix.java }}
         cache: maven
         check-latest: false
+    - name: Cache Maven distribution
+      uses: actions/cache@v4
+      with:
+        path: build/apache-maven-*
+        key: maven-distribution-${{ runner.os }}-${{ hashFiles('pom.xml') }}
+        restore-keys: maven-distribution-${{ runner.os }}-
     - name: Test Service with Maven
       run: build/mvn -Pgoogle-mirror test
     - name: Upload test log
@@ -98,12 +126,18 @@ jobs:
         java-version: ${{ matrix.java }}
         cache: maven
         check-latest: false
+    - name: Cache Maven distribution
+      uses: actions/cache@v4
+      with:
+        path: build/apache-maven-*
+        key: maven-distribution-${{ runner.os }}-${{ hashFiles('pom.xml') }}
+        restore-keys: maven-distribution-${{ runner.os }}-
     - name: Test with Maven
       run: |
         SPARK_BINARY_VERSION=${{ matrix.spark }}
         SPARK_MAJOR_VERSION=${SPARK_BINARY_VERSION%%.*}
         # enable AWS profile to run end-to-end tests with S3 storage
-        PROFILES="-Pgoogle-mirror,aws,spark-${{ matrix.spark }}"
+        PROFILES="-Pgoogle-mirror,aws,azure,spark-${{ matrix.spark }}"
         TEST_MODULES="client-spark/common,client-spark/spark-${SPARK_MAJOR_VERSION},client-spark/spark-${SPARK_MAJOR_VERSION}-columnar-common,client-spark/spark-${SPARK_MAJOR_VERSION}-shaded,tests/spark-it"
         build/mvn $PROFILES -pl $TEST_MODULES -am clean install -DskipTests
         build/mvn $PROFILES -pl $TEST_MODULES -Dspark.shuffle.sort.io.plugin.class=${{ matrix.shuffle-plugin-class }} test
@@ -126,6 +160,7 @@ jobs:
         spark:
           - '4.0'
           - '4.1'
+          - '4.2'
         shuffle-plugin-class:
           - 'org.apache.spark.shuffle.celeborn.CelebornShuffleDataIO'
     steps:
@@ -137,12 +172,18 @@ jobs:
           java-version: ${{ matrix.java }}
           cache: maven
           check-latest: false
+      - name: Cache Maven distribution
+        uses: actions/cache@v4
+        with:
+          path: build/apache-maven-*
+          key: maven-distribution-${{ runner.os }}-${{ hashFiles('pom.xml') }}
+          restore-keys: maven-distribution-${{ runner.os }}-
       - name: Test with Maven
         run: |
           SPARK_BINARY_VERSION=${{ matrix.spark }}
           SPARK_MAJOR_VERSION=${SPARK_BINARY_VERSION%%.*}
           # enable AWS profile to run end-to-end tests with S3 storage
-          PROFILES="-Pgoogle-mirror,aws,spark-${{ matrix.spark }}"
+          PROFILES="-Pgoogle-mirror,aws,azure,spark-${{ matrix.spark }}"
           TEST_MODULES="client-spark/common,client-spark/spark-3,client-spark/spark-3-columnar-common,client-spark/spark-${SPARK_MAJOR_VERSION}-shaded,tests/spark-it"
           build/mvn $PROFILES -pl $TEST_MODULES -am clean install -DskipTests
           build/mvn $PROFILES -pl $TEST_MODULES -Dspark.shuffle.sort.io.plugin.class=${{ matrix.shuffle-plugin-class }} test
@@ -176,6 +217,12 @@ jobs:
           java-version: ${{ matrix.java }}
           cache: maven
           check-latest: false
+      - name: Cache Maven distribution
+        uses: actions/cache@v4
+        with:
+          path: build/apache-maven-*
+          key: maven-distribution-${{ runner.os }}-${{ hashFiles('pom.xml') }}
+          restore-keys: maven-distribution-${{ runner.os }}-
       - name: Test with Maven
         run: |
           PROFILES="-Pgoogle-mirror,flink-${{ matrix.flink }}"
@@ -203,6 +250,7 @@ jobs:
           - '2.0'
           - '2.1'
           - '2.2'
+          - '2.3'
     steps:
       - uses: actions/checkout@v4
       - name: Setup JDK ${{ matrix.java }}
@@ -212,6 +260,12 @@ jobs:
           java-version: ${{ matrix.java }}
           cache: maven
           check-latest: false
+      - name: Cache Maven distribution
+        uses: actions/cache@v4
+        with:
+          path: build/apache-maven-*
+          key: maven-distribution-${{ runner.os }}-${{ hashFiles('pom.xml') }}
+          restore-keys: maven-distribution-${{ runner.os }}-
       - name: Test with Maven
         run: |
           PROFILES="-Pgoogle-mirror,flink-${{ matrix.flink }}"
@@ -244,6 +298,12 @@ jobs:
           java-version: ${{ matrix.java }}
           cache: maven
           check-latest: false
+      - name: Cache Maven distribution
+        uses: actions/cache@v4
+        with:
+          path: build/apache-maven-*
+          key: maven-distribution-${{ runner.os }}-${{ hashFiles('pom.xml') }}
+          restore-keys: maven-distribution-${{ runner.os }}-
       - name: Test with Maven
         run: |
           PROFILES="-Pgoogle-mirror,mr"

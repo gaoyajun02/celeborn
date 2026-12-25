@@ -255,8 +255,12 @@ object Utils extends Logging {
    * @return a randomly selected integer within the range [from, until)
    */
   def selectRandomInt(from: Int, until: Int): Int = {
-    ScalaRandom.nextInt(until - 1 - from) + from
+    ScalaRandom.nextInt(until - from) + from
   }
+
+  val MAX_SELECTABLE_PORT = 32768
+
+  def selectRandomPort(): Int = selectRandomInt(1024, MAX_SELECTABLE_PORT)
 
   def startServiceOnPort[T](
       startPort: Int,
@@ -689,22 +693,52 @@ object Utils extends Logging {
     }
   }
 
+  /** Application identifiers are used as directory names on local and remote filesystems. */
+  def validateApplicationId(applicationId: String): Unit = {
+    require(
+      isValidStoragePathComponent(applicationId),
+      "Application identifier must be well-formed Unicode and non-empty, must not be . or .., and must not contain " +
+        "slashes (/ or \\), colons (:), or control characters")
+  }
+
+  def validateShuffleFileName(fileName: String): Unit = {
+    require(
+      isValidStoragePathComponent(fileName),
+      "Shuffle file name must be a single valid path component")
+  }
+
+  private def isValidStoragePathComponent(name: String): Boolean = {
+    name != null && name.nonEmpty && name != "." && name != ".." &&
+    name.codePoints().noneMatch { c =>
+      // codePoints combines a valid surrogate pair and leaves an unpaired surrogate as is.
+      c == '/' || c == '\\' || c == ':' || Character.isISOControl(c) ||
+      (c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE)
+    }
+  }
+
   def makeShuffleKey(applicationId: String, shuffleId: Int): String = {
     s"$applicationId-$shuffleId"
   }
 
   def splitShuffleKey(shuffleKey: String): (String, Int) = {
-    val splits = shuffleKey.split("-")
-    val appId = splits.dropRight(1).mkString("-")
-    val shuffleId = splits.last.toInt
-    (appId, shuffleId)
+    // shuffleId is always the last '-'-delimited segment (see makeShuffleKey),
+    // and applicationId may itself contain '-' (e.g. Spark's application_<ts>_<id>),
+    // so locate the last '-' once instead of regex-splitting and rejoining.
+    val idx = shuffleKey.lastIndexOf('-')
+    (shuffleKey.substring(0, idx), shuffleKey.substring(idx + 1).toInt)
+  }
+
+  /** Only a canonical shuffle key with a valid application ID can identify a cleanup target. */
+  def parseShuffleKeyForCleanup(shuffleKey: String): Option[(String, Int)] = {
+    Try(splitShuffleKey(shuffleKey)).toOption.filter { case (appId, shuffleId) =>
+      isValidStoragePathComponent(appId) && makeShuffleKey(appId, shuffleId) == shuffleKey
+    }
   }
 
   def splitPartitionLocationUniqueId(uniqueId: String): (Int, Int) = {
-    val splits = uniqueId.split("-")
-    val partitionId = splits.dropRight(1).mkString("-").toInt
-    val epoch = splits.last.toInt
-    (partitionId, epoch)
+    // epoch is the last segment; partitionId (Int) never contains '-'.
+    val idx = uniqueId.lastIndexOf('-')
+    (uniqueId.substring(0, idx).toInt, uniqueId.substring(idx + 1).toInt)
   }
 
   def makeReducerKey(shuffleId: Int, partitionId: Int): String = {
@@ -724,10 +758,9 @@ object Utils extends Logging {
   }
 
   def splitAttemptKey(attemptKey: String): (Int, Int) = {
-    val splits = attemptKey.split("-")
-    val mapId = splits(0).toInt
-    val attemptId = splits(1).toInt
-    (mapId, attemptId)
+    // Fixed two-segment layout: "<mapId>-<attemptId>", both Int.
+    val idx = attemptKey.indexOf('-')
+    (attemptKey.substring(0, idx).toInt, attemptKey.substring(idx + 1).toInt)
   }
 
   def shuffleKeyPrefix(shuffleKey: String): String = {
@@ -1113,7 +1146,7 @@ object Utils extends Logging {
   def tryWithResources[R <: Closeable, U](f: => R)(func: R => U): U = {
     val res = f
     try {
-      func(f)
+      func(res)
     } finally {
       if (null != res) {
         res.close()
@@ -1168,14 +1201,6 @@ object Utils extends Logging {
       case 3 => DiskStatus.HIGH_DISK_USAGE
       case 4 => DiskStatus.CRITICAL_ERROR
       case _ => null
-    }
-  }
-
-  def getPeerPath(path: String): String = {
-    if (path.endsWith("0")) {
-      path.substring(0, path.length - 1) + "1"
-    } else {
-      path.substring(0, path.length - 1) + "0"
     }
   }
 

@@ -96,6 +96,12 @@ master:
   # -- Number of Celeborn master replicas to deploy, should not less than 3.
   replicas: 3
 
+  # -- Pod management policy for the Celeborn master statefulset, empty means `OrderedReady`.
+  # `Parallel` is required when `master.startupProbe` or `master.readinessProbe` is set. The
+  # field is immutable, so changing it on an existing release requires recreating the
+  # statefulset. See README.md.
+  podManagementPolicy: ""
+
   # -- Annotations for Celeborn master pods.
   annotations:
     # key1: value1
@@ -126,6 +132,37 @@ master:
   - name: celeborn-ratis
     mountPath: /mnt/celeborn_ratis
 
+  # -- Startup probe for Celeborn master containers. Disabled by default: `/healthz` needs a
+  # Celeborn release that serves it, and the probe gates readiness, so it requires
+  # `master.podManagementPolicy: Parallel`. See README.md.
+  startupProbe:
+    # httpGet:
+    #   path: /healthz
+    #   port: metrics
+    # periodSeconds: 10
+    # timeoutSeconds: 5
+    # failureThreshold: 30
+
+  # -- Liveness probe for Celeborn master containers. Disabled by default: `/healthz` needs a
+  # Celeborn release that serves it. Pair it with `master.startupProbe`, or the liveness probe
+  # restarts a master still waiting for its peers. See README.md.
+  livenessProbe:
+    # httpGet:
+    #   path: /healthz
+    #   port: metrics
+    # periodSeconds: 10
+    # timeoutSeconds: 5
+    # failureThreshold: 6
+
+  # -- Readiness probe for Celeborn master containers. Disabled by default: a master waits for the
+  # DNS records of all master replicas before it starts serving, and with the default
+  # `OrderedReady` pod management no further replica is created until the previous one is ready.
+  # Requires `master.podManagementPolicy: Parallel`. See README.md.
+  readinessProbe:
+    # httpGet:
+    #   path: /healthz
+    #   port: metrics
+
   # -- Resources for Celeborn master containers.
   resources:
     # requests:
@@ -142,6 +179,9 @@ master:
     # runAsUser: 10006
     # runAsGroup: 10006
     # fsGroup: 10006
+
+  # Add additional init containers into masters.
+  extraInitContainers: []
 
   # -- Volumes for Celeborn master pods.
   volumes:
@@ -171,6 +211,9 @@ master:
             - master
         topologyKey: kubernetes.io/hostname
 
+  # -- Topology spread constraints for Celeborn master pods.
+  topologySpreadConstraints: []
+
   # -- Tolerations for Celeborn master pods.
   tolerations:
   # - key: key1
@@ -180,6 +223,21 @@ master:
   # - key: key2
   #   operator: Exists
   #   effect: NoSchedule
+
+  # Pod disruption budget for the Celeborn master statefulset. It limits voluntary disruptions,
+  # such as node drains during a cluster upgrade, not pod deletions or rollouts. Pair with
+  # `master.readinessProbe` (and `master.podManagementPolicy: Parallel`) on images serving
+  # `/healthz` so a restarted master only restores the budget once it is serving. See README.md.
+  podDisruptionBudget:
+    # -- Whether to create a PodDisruptionBudget for the Celeborn masters.
+    enabled: false
+    # -- Minimum number of masters that must stay available. Takes precedence over
+    # `maxUnavailable` when set.
+    minAvailable:
+    # -- Maximum number of masters that may be unavailable. With 3 masters, the default of 1
+    # keeps at least 2 pods Ready, which preserves the Raft quorum only when readiness reflects
+    # that a restarted master is serving (for example with `master.readinessProbe`).
+    maxUnavailable: 1
 
   # Priority class for Celeborn master pods.
   priorityClass:
@@ -220,10 +278,119 @@ master:
 
 worker:
   # -- Number of Celeborn worker replicas to deploy, should less than node number.
+  # With `worker.zoneAwareReplication.enabled`, this is the total across all zones and each
+  # zone deploys `ceil(replicas / number of zones)`.
   replicas: 5
 
-  # -- Value for terminationGracePeriodSeconds for worker pods
+  # Zone-aware replication: render one worker statefulset per zone instead of a single one
+  # for the whole cluster, so zone membership is a property of the statefulset rather than
+  # the outcome of scheduling. See README.md.
+  zoneAwareReplication:
+    # -- Whether to deploy one Celeborn worker statefulset per zone.
+    enabled: false
+    # -- Publish the zone as a `zone` label on every metric the worker emits, through
+    # `celeborn.metrics.extraLabels`, so autoscaling and dashboards can select a zone without
+    # matching on pod names. Appends to any `celeborn.metrics.extraLabels` already configured.
+    metricsLabel: true
+    # -- Zone definitions. Redefine the whole list to change any part of it, as YAML cannot
+    # merge list entries.
+    zones: []
+    # -- Name of the zone. Used in the statefulset name and in the
+    # `celeborn.apache.org/zone` label, so it must be a valid label value.
+    # - name: us-east-1a
+    #   # -- Node selector for this zone, merged over `worker.nodeSelector` (this one wins).
+    #   nodeSelector:
+    #     topology.kubernetes.io/zone: us-east-1a
+    #   # -- Replicas for this zone. Overrides the even split of `worker.replicas`.
+    #   replicas: 3
+    #   # -- Affinity for this zone. Replaces `worker.affinity` when set.
+    #   affinity: {}
+
+  # -- Pod management policy for the Celeborn worker statefulsets, empty means `OrderedReady`.
+  # With `OrderedReady`, `worker.readinessProbe` also serializes a cold start; `Parallel` starts
+  # all workers at once. The field is immutable, so changing it on an existing release requires
+  # recreating the statefulset. See README.md.
+  podManagementPolicy: ""
+
+  # -- Value for terminationGracePeriodSeconds for worker pods. Raise it above
+  # `celeborn.worker.decommission.forceExitTimeout` when `worker.drain` is enabled, otherwise
+  # kubelet kills a draining worker before it finishes. See README.md.
   terminationGracePeriodSeconds: 30
+
+  # Ask a worker to drain before Kubernetes removes it. Deleting a pod only sends SIGTERM,
+  # which never reaches Celeborn's decommission path, so the worker would leave with its
+  # shuffle data and any application still reading it loses that stage. Useful with a fixed
+  # replica count as well as with `worker.autoscaling`.
+  drain:
+    # -- Whether to add a preStop hook that asks the worker to decommission when a scale-in is
+    # removing it, and to shut down gracefully otherwise. The pod tells the two apart by
+    # comparing its own ordinal with the statefulset's desired replica count, and falls back to
+    # a graceful shutdown when it cannot read it. Enable this alongside `worker.autoscaling`:
+    # without it a scale-in is destructive. Needs `rbac.create` and
+    # `celeborn.worker.graceful.shutdown.enabled`. Not supported with worker HTTP TLS or
+    # authentication. See README.md.
+    enabled: false
+    # -- Decommission on every termination, not only a scale-in. Set this when the worker's
+    # storage does not outlive its pod: graceful shutdown persists state to recover from on
+    # restart, and with nothing to recover a rollout drops its in-flight shuffles. The cost is
+    # that rollouts and node drains then wait for the drain too, bounded by
+    # `celeborn.worker.decommission.forceExitTimeout`. See README.md.
+    alwaysDecommission: false
+
+  # Autoscaling for Celeborn workers, via a KEDA ScaledObject per worker statefulset.
+  # Requires KEDA in the cluster. See README.md.
+  autoscaling:
+    # -- Whether to create a KEDA ScaledObject for each worker statefulset.
+    enabled: false
+    # -- Lower bound. Empty means the statefulset's own replica count, which is
+    # `worker.replicas` split across zones when zone-aware replication is enabled. 0 needs a
+    # trigger in `triggers` that does not depend on the workers' own metrics. See README.md.
+    minReplicaCount:
+    # -- Upper bound, per statefulset (so per zone, when zones are enabled).
+    maxReplicaCount: 10
+    # -- How often KEDA evaluates the triggers, in seconds.
+    pollingInterval: 30
+    # -- Seconds before scaling to zero. Only applies with `minReplicaCount: 0`; pace
+    # ordinary scale-in with `behavior.scaleDown` instead.
+    cooldownPeriod: 300
+    # -- Scaling behaviour, passed through to the underlying HPA.
+    behavior: {}
+    # -- Prometheus-compatible endpoint the built-in triggers below query. Required unless
+    # both are disabled.
+    prometheusAddress: ""
+
+    # Scale out when the fullest worker runs out of disk. This is the signal that bites
+    # first: a worker that fills up stops accepting pushes.
+    # This doubles as the slot utilization target: a disk's `maxSlots` is its total space
+    # divided by the estimated partition size, so slots and disk fill in step. See README.md.
+    diskUsage:
+      # -- Whether to add the disk usage trigger.
+      enabled: true
+      # -- Fraction of the worker's Celeborn disk capacity in use, between 0 and 1.
+      threshold: "0.70"
+
+    # Scale out when workers run short of off-heap memory. A worker stops accepting pushes at
+    # `celeborn.worker.directMemoryRatioToPauseReceive`, so this is the other way a worker
+    # takes itself out of service. See README.md.
+    memoryUsage:
+      # -- Whether to add the off-heap memory trigger.
+      enabled: true
+      # -- Fraction of the worker's off-heap memory in use, between 0 and 1. Keep it below
+      # `celeborn.worker.directMemoryRatioToPauseReceive` (0.85) so capacity arrives before
+      # pushes pause.
+      threshold: "0.70"
+
+    # -- Extra KEDA triggers, appended to the built-in ones. Rendered through `tpl`, so
+    # `{{ .zone.name }}` resolves to the zone of the statefulset being scaled and one
+    # definition covers every zone. Referencing it with zones off is rejected at render time.
+    triggers: []
+    # - type: prometheus
+    #   # `Value`, not KEDA's `AverageValue` default, for a saturation ratio. See README.md.
+    #   metricType: Value
+    #   metadata:
+    #     serverAddress: http://prometheus.monitoring.svc.cluster.local:9090
+    #     query: max(1 - metrics_DeviceCelebornFreeBytes_Value{role="Worker",zone="{{ .zone.name }}"} / metrics_DeviceCelebornTotalBytes_Value{role="Worker",zone="{{ .zone.name }}"})
+    #     threshold: "0.7"
 
   # -- Annotations for Celeborn worker pods.
   annotations:
@@ -263,6 +430,34 @@ worker:
   - name: disk4
     mountPath: /mnt/disk4
 
+  # -- Startup probe for Celeborn worker containers. Disabled by default, since no liveness probe
+  # is configured by default either.
+  startupProbe:
+    # httpGet:
+    #   path: /healthz
+    #   port: metrics
+
+  # -- Liveness probe for Celeborn worker containers. Disabled by default: worker `/healthz`
+  # fails while the worker is not registered with the master, so a liveness probe on it would
+  # restart every worker during a master outage. See README.md.
+  livenessProbe:
+    # httpGet:
+    #   path: /healthz
+    #   port: metrics
+
+  # -- Readiness probe for Celeborn worker containers. `/healthz` reports healthy only once the
+  # worker is initialized and registered with the master, which keeps a rolling update from
+  # advancing to the next worker too early. Disabled by default: it needs a Celeborn release
+  # that serves `/healthz`. See README.md.
+  readinessProbe:
+    # httpGet:
+    #   path: /healthz
+    #   port: metrics
+    # initialDelaySeconds: 10
+    # periodSeconds: 10
+    # timeoutSeconds: 5
+    # failureThreshold: 3
+
   # -- Resources for Celeborn worker containers.
   resources:
     # requests:
@@ -280,7 +475,7 @@ worker:
     # runAsGroup: 10006
     # fsGroup: 10006
 
-  # Add additional init containers into workers (templated).
+  # Add additional init containers into workers.
   extraInitContainers: []
 
   # --Volumes for Celeborn worker pods.
@@ -323,6 +518,9 @@ worker:
             - worker
         topologyKey: kubernetes.io/hostname
 
+  # -- Topology spread constraints for Celeborn worker pods.
+  topologySpreadConstraints: []
+
   # -- Tolerations for Celeborn worker pods.
   tolerations:
   # - key: key1
@@ -332,6 +530,24 @@ worker:
   # - key: key2
   #   operator: Exists
   #   effect: NoSchedule
+
+  # Pod disruption budget for the Celeborn worker statefulsets, one per statefulset (so one per
+  # zone with `worker.zoneAwareReplication`). It limits voluntary disruptions, such as node drains
+  # during a cluster upgrade, not pod deletions, rollouts or scale-in. Pair with
+  # `worker.readinessProbe` on images serving `/healthz` so a restarted worker only restores the
+  # budget after registering with the master. Independent per-zone budgets allow concurrent
+  # evictions across zones; serialize zone maintenance or enable `worker.drain` with
+  # `worker.drain.alwaysDecommission` when live shuffle data must survive. See README.md.
+  podDisruptionBudget:
+    # -- Whether to create a PodDisruptionBudget for each Celeborn worker statefulset.
+    enabled: false
+    # -- Minimum number of workers per statefulset that must stay available. Takes precedence
+    # over `maxUnavailable` when set.
+    minAvailable:
+    # -- Maximum number of workers per statefulset that may be unavailable. With zone-aware
+    # replication this applies per zone, so a single-worker zone can still lose its only worker
+    # and concurrent zone drains can evict one worker per zone at once.
+    maxUnavailable: 1
 
   # Priority class for Celeborn worker pods.
   priorityClass:

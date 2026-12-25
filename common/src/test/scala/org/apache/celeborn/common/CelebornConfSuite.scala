@@ -20,10 +20,34 @@ package org.apache.celeborn.common
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.common.CelebornConf._
 import org.apache.celeborn.common.internal.config.ConfigEntry
-import org.apache.celeborn.common.network.util.IOMode
 import org.apache.celeborn.common.protocol.StorageInfo
 
 class CelebornConfSuite extends CelebornFunSuite {
+
+  test("master split slot assign max workers must be positive") {
+    Seq("0", "-1").foreach { value =>
+      val error = intercept[IllegalArgumentException] {
+        new CelebornConf()
+          .set(MASTER_SPLIT_SLOT_ASSIGN_MAX_WORKERS.key, value)
+          .masterSplitSlotAssignMaxWorkers
+      }
+      assert(error.getMessage.contains("Must be positive."))
+    }
+  }
+
+  test("dynamic resource update time must be non-negative") {
+    assert(
+      new CelebornConf()
+        .set(CLIENT_SHUFFLE_DYNAMIC_RESOURCE_UPDATE_TIME.key, "0")
+        .clientShuffleDynamicResourceUpdateTime == 0L)
+
+    val error = intercept[IllegalArgumentException] {
+      new CelebornConf()
+        .set(CLIENT_SHUFFLE_DYNAMIC_RESOURCE_UPDATE_TIME.key, "-1ms")
+        .clientShuffleDynamicResourceUpdateTime
+    }
+    assert(error.getMessage.contains("Must be non-negative."))
+  }
 
   test("JVMQuake thresholds should preserve configured time units") {
     val conf = new CelebornConf()
@@ -287,7 +311,7 @@ class CelebornConfSuite extends CelebornFunSuite {
 
   // Transport conf tests
 
-  private val transportTestNetworkIoMode = IOMode.EPOLL.name()
+  private val transportTestNetworkIoMode = CelebornConf.networkIoMode()
   private val transportTestNetworkIoPreferDirectBufs =
     !NETWORK_IO_PREFER_DIRECT_BUFS.defaultValue.get
 
@@ -397,6 +421,21 @@ class CelebornConfSuite extends CelebornFunSuite {
     // set in rpc, so should work for specific rpc servers
     validateDefaultTransportConfValue(conf, "rpc_service")
     validateDefaultTransportConfValue(conf, "rpc_app")
+  }
+
+  test("sslEnabledExplicitly ignores global and parent module defaults") {
+    val conf = new CelebornConf()
+    conf.set("celeborn.ssl.enabled", "true")
+    conf.set("celeborn.ssl.rpc.enabled", "true")
+    assert(conf.sslEnabled("rpc_service"))
+    assert(!conf.sslEnabledExplicitly("rpc_service"))
+    assert(!conf.sslEnabledExplicitly("ratis"))
+
+    conf.set("celeborn.ssl.ratis.enabled", "true")
+    assert(conf.sslEnabledExplicitly("ratis"))
+
+    conf.set("celeborn.ssl.ratis.enabled", "false")
+    assert(!conf.sslEnabledExplicitly("ratis"))
   }
 
   test("Test fallback config works even with parent") {

@@ -39,6 +39,7 @@ trait DeviceMonitor {
   def startCheck() {}
   def registerFileWriter(fileWriter: PartitionDataWriter, filePath: String): Unit = {}
   def unregisterFileWriter(fileWriter: PartitionDataWriter): Unit = {}
+  def unregisterFileWriter(fileWriter: PartitionDataWriter, filePath: String): Unit = {}
   // Only local flush needs device monitor.
   def registerFlusher(flusher: LocalFlusher): Unit = {}
   def unregisterFlusher(flusher: LocalFlusher): Unit = {}
@@ -107,6 +108,14 @@ class LocalDeviceMonitor(
           diskInfos.map(_.actualUsableSpace).sum
         }
       }
+    workerSource.addGauge(WorkerSource.UNHEALTHY_DISK_COUNT) { () =>
+      diskInfos.values().asScala.count(_.status != DiskStatus.HEALTHY)
+    }
+    diskInfos.asScala.foreach { case (mountPoint, diskInfo) =>
+      workerSource.addGauge(WorkerSource.DISK_STATUS, Map("mountpoint" -> mountPoint)) { () =>
+        diskInfo.status.getValue
+      }
+    }
   }
 
   override def startCheck(): Unit = {
@@ -191,7 +200,11 @@ class LocalDeviceMonitor(
   }
 
   override def unregisterFileWriter(fileWriter: PartitionDataWriter): Unit = {
-    val mountPoint = DeviceInfo.getMountPoint(fileWriter.getFilePath, diskInfos)
+    unregisterFileWriter(fileWriter, fileWriter.getFilePath)
+  }
+
+  override def unregisterFileWriter(fileWriter: PartitionDataWriter, filePath: String): Unit = {
+    val mountPoint = DeviceInfo.getMountPoint(filePath, diskInfos)
     observedDevices.get(diskInfos.get(mountPoint).deviceInfo).removeObserver(fileWriter)
   }
 

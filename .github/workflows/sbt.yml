@@ -43,8 +43,8 @@ jobs:
           - 11
           - 17
         scala:
-          - '2.12.15'
-          - '2.13.5'
+          - '2.12.18'
+          - '2.13.16'
     steps:
     - uses: actions/checkout@v4
     - name: Setup JDK ${{ matrix.java }}
@@ -53,6 +53,16 @@ jobs:
         distribution: zulu
         java-version: ${{ matrix.java }}
         check-latest: false
+    - name: Cache SBT launcher and dependencies
+      uses: actions/cache@v4
+      with:
+        path: |
+          build/*.jar
+          ~/.sbt
+          ~/.cache/coursier
+        key: sbt-${{ github.job }}-${{ matrix.java }}-${{ matrix.scala }}-${{ matrix.spark }}${{ matrix.flink }}-${{ hashFiles('project/**/*.scala', 'project/**/*.sbt', 'project/build.properties', 'build/sbt', 'build/sbt-launch-lib.bash') }}
+        restore-keys: |
+          sbt-
     - name: Test Service with SBT
       run: |
         build/sbt ++${{ matrix.scala }} "clean; test"
@@ -157,6 +167,16 @@ jobs:
         distribution: zulu
         java-version: ${{ matrix.java }}
         check-latest: false
+    - name: Cache SBT launcher and dependencies
+      uses: actions/cache@v4
+      with:
+        path: |
+          build/*.jar
+          ~/.sbt
+          ~/.cache/coursier
+        key: sbt-${{ github.job }}-${{ matrix.java }}-${{ matrix.scala }}-${{ matrix.spark }}${{ matrix.flink }}-${{ hashFiles('project/**/*.scala', 'project/**/*.sbt', 'project/build.properties', 'build/sbt', 'build/sbt-launch-lib.bash') }}
+        restore-keys: |
+          sbt-
     - name: Test with SBT
       run: |
         build/sbt -Dspark.shuffle.plugin.class=${{ matrix.shuffle-plugin-class }} -Pspark-${{ matrix.spark }} ++${{ matrix.scala }} "clean; celeborn-spark-group/test"
@@ -177,6 +197,7 @@ jobs:
         spark:
           - '4.0'
           - '4.1'
+          - '4.2'
         java:
           - 17
         scala-binary:
@@ -188,6 +209,8 @@ jobs:
             scala: '2.13.16'
           - spark: '4.1'
             scala: '2.13.17'
+          - spark: '4.2'
+            scala: '2.13.18'
     steps:
       - uses: actions/checkout@v4
       - name: Setup JDK ${{ matrix.java }}
@@ -196,6 +219,16 @@ jobs:
           distribution: zulu
           java-version: ${{ matrix.java }}
           check-latest: false
+      - name: Cache SBT launcher and dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/*.jar
+            ~/.sbt
+            ~/.cache/coursier
+          key: sbt-${{ github.job }}-${{ matrix.java }}-${{ matrix.scala }}-${{ matrix.spark }}${{ matrix.flink }}-${{ hashFiles('project/**/*.scala', 'project/**/*.sbt', 'project/build.properties', 'build/sbt', 'build/sbt-launch-lib.bash') }}
+          restore-keys: |
+            sbt-
       - name: Test with SBT
         run: |
           build/sbt -Dspark.shuffle.plugin.class=${{ matrix.shuffle-plugin-class }} -Pspark-${{ matrix.spark }} ++${{ matrix.scala }} "clean; celeborn-spark-group/test"
@@ -228,6 +261,16 @@ jobs:
           distribution: zulu
           java-version: ${{ matrix.java }}
           check-latest: false
+      - name: Cache SBT launcher and dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/*.jar
+            ~/.sbt
+            ~/.cache/coursier
+          key: sbt-${{ github.job }}-${{ matrix.java }}-${{ matrix.scala }}-${{ matrix.spark }}${{ matrix.flink }}-${{ hashFiles('project/**/*.scala', 'project/**/*.sbt', 'project/build.properties', 'build/sbt', 'build/sbt-launch-lib.bash') }}
+          restore-keys: |
+            sbt-
       - name: Test with SBT
         run: |
           build/sbt -Pflink-${{ matrix.flink }} "clean; celeborn-flink-group/test"
@@ -252,6 +295,7 @@ jobs:
           - '2.0'
           - '2.1'
           - '2.2'
+          - '2.3'
     steps:
       - uses: actions/checkout@v4
       - name: Setup JDK ${{ matrix.java }}
@@ -260,6 +304,16 @@ jobs:
           distribution: zulu
           java-version: ${{ matrix.java }}
           check-latest: false
+      - name: Cache SBT launcher and dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/*.jar
+            ~/.sbt
+            ~/.cache/coursier
+          key: sbt-${{ github.job }}-${{ matrix.java }}-${{ matrix.scala }}-${{ matrix.spark }}${{ matrix.flink }}-${{ hashFiles('project/**/*.scala', 'project/**/*.sbt', 'project/build.properties', 'build/sbt', 'build/sbt-launch-lib.bash') }}
+          restore-keys: |
+            sbt-
       - name: Test with SBT
         run: |
           build/sbt -Pflink-${{ matrix.flink }} "clean; celeborn-flink-group/test"
@@ -288,6 +342,16 @@ jobs:
           distribution: zulu
           java-version: ${{ matrix.java }}
           check-latest: false
+      - name: Cache SBT launcher and dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/*.jar
+            ~/.sbt
+            ~/.cache/coursier
+          key: sbt-${{ github.job }}-${{ matrix.java }}-${{ matrix.scala }}-${{ matrix.spark }}${{ matrix.flink }}-${{ hashFiles('project/**/*.scala', 'project/**/*.sbt', 'project/build.properties', 'build/sbt', 'build/sbt-launch-lib.bash') }}
+          restore-keys: |
+            sbt-
       - name: Test with SBT
         run: |
           build/sbt -Pmr "clean; celeborn-mr-group/test"
@@ -316,6 +380,16 @@ jobs:
           distribution: zulu
           java-version: ${{ matrix.java }}
           check-latest: false
+      - name: Cache SBT launcher and dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/*.jar
+            ~/.sbt
+            ~/.cache/coursier
+          key: sbt-${{ github.job }}-${{ matrix.java }}-${{ matrix.scala }}-${{ matrix.spark }}${{ matrix.flink }}-${{ hashFiles('project/**/*.scala', 'project/**/*.sbt', 'project/build.properties', 'build/sbt', 'build/sbt-launch-lib.bash') }}
+          restore-keys: |
+            sbt-
       - name: Test with SBT
         run: |
           build/sbt "clean;celeborn-openapi-client/check"

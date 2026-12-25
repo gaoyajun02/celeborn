@@ -19,12 +19,15 @@ package org.apache.celeborn.service.deploy.worker.storage
 
 import java.util.concurrent.atomic.AtomicInteger
 
+import scala.collection.mutable.ListBuffer
+
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.exception.CelebornIOException
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.{DiskFileInfo, FileInfo}
 import org.apache.celeborn.common.metrics.source.AbstractSource
-import org.apache.celeborn.common.protocol.{PartitionType, StorageInfo}
+import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionType, StorageInfo}
+import org.apache.celeborn.common.util.ExceptionUtils
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager
 
 class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: AbstractSource)
@@ -32,25 +35,42 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
   private val createFileOrder: Option[List[String]] = conf.workerStoragePolicyCreateFilePolicy
   private val evictFileOrder: Option[Map[String, List[String]]] =
     conf.workerStoragePolicyEvictFilePolicy
+  private val memoryFileStorageReplicaEnabled: Boolean =
+    conf.workerMemoryFileStorageReplicaEnabled
 
+  /**
+   * Returns null when there is no evict policy for the storage type of `celebornFile`. An eviction
+   * is retried while the memory pressure lasts, so its failures are not logged here, but left to
+   * the caller.
+   *
+   * @throws CelebornIOException when no storage in the evict policy is available, or when the
+   *                             creation is interrupted. Its cause is the first failure, and the
+   *                             other failures are suppressed.
+   */
+  @throws[CelebornIOException]
   def getEvictedFileWriter(
       celebornFile: TierWriterBase,
       partitionDataWriterContext: PartitionDataWriterContext,
       numPendingWrites: AtomicInteger,
       notifier: FlushNotifier): TierWriterBase = {
-    evictFileOrder.foreach { order =>
-      val orderList = order.get(celebornFile.storageType.name())
-      if (orderList != null) {
-        return createFileWriter(
+    val storageType = celebornFile.storageType.name()
+    // Never evict a file to its own storage type, e.g. MEMORY to MEMORY.
+    val evictOrder: Option[List[String]] = evictFileOrder
+      .flatMap(policy => policy.get(storageType))
+      .map(_.filterNot(StorageInfo.fromStrToType(_) == celebornFile.storageType))
+      .filter(_.nonEmpty)
+    evictOrder match {
+      case Some(orderList) =>
+        createFileWriter(
           partitionDataWriterContext,
           numPendingWrites,
           notifier,
-          orderList,
+          Some(orderList),
           true)
-      }
+      case None =>
+        logDebug(s"Create evict file failed for ${partitionDataWriterContext.getPartitionLocation} - no policy for $storageType")
+        null
     }
-    logError(s"Create evict file failed for ${partitionDataWriterContext.getPartitionLocation} - no policy for ${celebornFile.storageType.name()}")
-    null
   }
 
   def createFileWriter(
@@ -84,7 +104,9 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
           new ReducePartitionMetaHandler(partitionDataWriterContext.isRangeReadFilter, fileInfo)
         case PartitionType.MAP =>
           if (partitionDataWriterContext.isSegmentGranularityVisible) {
-            new SegmentMapPartitionMetaHandler(fileInfo.asInstanceOf[DiskFileInfo], notifier)
+            new SegmentMapPartitionMetaHandler(
+              fileInfo.asInstanceOf[DiskFileInfo],
+              notifier)
           } else {
             new MapPartitionMetaHandler(
               fileInfo.asInstanceOf[DiskFileInfo],
@@ -93,12 +115,34 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
       }
     }
 
+    // The callers of an eviction report its failures, see getEvictedFileWriter.
+    def logFailure(msg: => String, e: Throwable = null): Unit = {
+      if (evict) {
+        logDebug(msg, e)
+      } else {
+        logError(msg, e)
+      }
+    }
+
+    // The first failure is the cause of the exception thrown when no file can be created, and the
+    // other failures are suppressed by it.
+    var firstFailure: Exception = null
+    val otherFailures = ListBuffer[Exception]()
+
     def tryCreateFileByType(storageInfoType: StorageInfo.Type): TierWriterBase = {
-      val overrideType = if (evict) storageInfoType else location.getStorageInfo.getType
+      val locationType = location.getStorageInfo.getType
+      // A MEMORY allocation hint does not identify a disk backend. If memory cannot
+      // be used, create the file on the backend selected by the storage policy.
+      val overrideType =
+        if (evict || locationType == StorageInfo.Type.MEMORY) storageInfoType else locationType
       try {
         storageInfoType match {
           case StorageInfo.Type.MEMORY =>
-            if (location.getStorageInfo.memoryAvailable() && MemoryManager.instance().memoryFileStorageAvailable()) {
+            if (!memoryFileStorageReplicaEnabled
+              && location.getMode == PartitionLocation.Mode.REPLICA) {
+              logDebug(s"Skip memory file for replica ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName}")
+              null
+            } else if (location.getStorageInfo.memoryAvailable() && MemoryManager.instance().memoryFileStorageAvailable()) {
               logDebug(s"Create memory file for ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName}")
               val memoryFileInfo = storageManager.createMemoryFileInfo(
                 partitionDataWriterContext.getAppId,
@@ -135,47 +179,71 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
                 partitionDataWriterContext.getUserIdentifier,
                 partitionDataWriterContext.getPartitionType,
                 partitionDataWriterContext.isPartitionSplitEnabled,
-                overrideType // this is different from location type, in case of eviction
-              )
-              partitionDataWriterContext.setWorkingDir(workingDir)
-              val metaHandler = getPartitionMetaHandler(diskFileInfo)
-              if (flusher.isInstanceOf[LocalFlusher]
-                && location.getStorageInfo.localDiskAvailable()) {
-                new LocalTierWriter(
-                  conf,
-                  metaHandler,
-                  numPendingWrites,
-                  notifier,
-                  flusher,
-                  source,
-                  diskFileInfo,
-                  diskFileInfo.getStorageType,
-                  partitionDataWriterContext,
-                  storageManager)
-              } else {
-                new DfsTierWriter(
-                  conf,
-                  metaHandler,
-                  numPendingWrites,
-                  notifier,
-                  flusher,
-                  source,
-                  diskFileInfo,
-                  diskFileInfo.getStorageType,
-                  partitionDataWriterContext,
-                  storageManager)
+                overrideType)
+              var metaHandler: PartitionMetaHandler = null
+              try {
+                partitionDataWriterContext.setWorkingDir(workingDir)
+                metaHandler = getPartitionMetaHandler(diskFileInfo)
+                if (flusher.isInstanceOf[LocalFlusher]
+                  && location.getStorageInfo.localDiskAvailable()) {
+                  new LocalTierWriter(
+                    conf,
+                    metaHandler,
+                    numPendingWrites,
+                    notifier,
+                    flusher,
+                    source,
+                    diskFileInfo,
+                    diskFileInfo.getStorageType,
+                    partitionDataWriterContext,
+                    storageManager)
+                } else {
+                  new DfsTierWriter(
+                    conf,
+                    metaHandler,
+                    numPendingWrites,
+                    notifier,
+                    flusher,
+                    source,
+                    diskFileInfo,
+                    diskFileInfo.getStorageType,
+                    partitionDataWriterContext,
+                    storageManager)
+                }
+              } catch {
+                case t: Throwable =>
+                  val cleanup = new CleanupSteps
+                  if (metaHandler != null) cleanup.attempt(metaHandler.beforeDestroy())
+                  cleanup.attempt(storageManager.discardCreatedDiskFile(
+                    partitionDataWriterContext.getShuffleKey,
+                    location.getFileName,
+                    diskFileInfo))
+                  cleanup.addSuppressedTo(t)
+                  throw t
               }
             } else {
-              logError(
+              logFailure(
                 s"CANNOT create non-memory file for ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName} because localOrDfsStorageAvailable is false")
               null
             }
         }
       } catch {
         case e: Exception =>
-          logError(
-            s"create celeborn file for storage $storageInfoType failed for ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName}",
-            e)
+          val msg =
+            s"create celeborn file for storage $storageInfoType failed for ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName}"
+          // A DFS writer wraps an InterruptedException in a RuntimeException, and an interrupted
+          // cleanup only restores the interrupt status. Either way, do not try the next storage type.
+          if (ExceptionUtils.findInterruptedException(e) != null
+            || Thread.currentThread().isInterrupted) {
+            Thread.currentThread().interrupt()
+            throw new CelebornIOException(s"Interrupted, $msg", e)
+          }
+          logFailure(msg, e)
+          if (firstFailure == null) {
+            firstFailure = e
+          } else {
+            otherFailures += e
+          }
           null
       }
     }
@@ -194,6 +262,10 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
         // will not allocate slots on memory storage
         if (order.exists(_.contains(StorageInfo.Type.MEMORY.name()))) {
           order.get.indexOf(StorageInfo.Type.MEMORY.name())
+        } else if (location.getStorageInfo.getType == StorageInfo.Type.MEMORY) {
+          // The worker may disable memory in its creation policy even when the
+          // client supplies a MEMORY hint. Start with the first configured backend.
+          0
         } else {
           order.get.indexOf(
             partitionDataWriterContext.getPartitionLocation.getStorageInfo.getType.name())
@@ -211,10 +283,15 @@ class StoragePolicy(conf: CelebornConf, storageManager: StorageManager, source: 
       }
     }
 
-    logError(
+    logFailure(
       s"Could not create file for storage type ${location.getStorageInfo.getType}, tried ${order.get} firstIndex $firstIndex for ${partitionDataWriterContext.getShuffleKey} ${partitionDataWriterContext.getPartitionLocation.getFileName}")
 
-    throw new CelebornIOException(
-      s"Create file failed for context ${partitionDataWriterContext.toString}, tried ${order.get} firstIndex $firstIndex")
+    val failure = new CelebornIOException(
+      s"Create file failed for context ${partitionDataWriterContext.toString}, tried ${order.get} firstIndex $firstIndex",
+      firstFailure)
+    for (otherFailure <- otherFailures) {
+      failure.addSuppressed(otherFailure)
+    }
+    throw failure
   }
 }

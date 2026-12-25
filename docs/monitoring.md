@@ -47,6 +47,7 @@ Each instance can report to zero or more _sinks_. Sinks are contained in the
 * `PrometheusServlet`: Adds a servlet within the existing Celeborn REST API to serve metrics data in Prometheus format.
 * `JsonServlet`: Adds a servlet within the existing Celeborn REST API to serve metrics data in JSON format.
 * `GraphiteSink`: Sends metrics to a Graphite node.
+* `JmxSink`: Registers metrics for viewing in a JMX console.
 * `LoggerSink`: Scrape metrics periodically and output them to the logger files if you have enabled
   `celeborn.metrics.loggerSink.output.enabled`. This is used as safety valve to make sure the
   metrics data won't exist in the memory for a long time. If you don't have a metrics collector to
@@ -114,12 +115,14 @@ These metrics are exposed by Celeborn master.
     | WorkerCount                  | The count of active workers.                                                              |
     | LostWorkerCount              | The count of workers in lost list.                                                        |
     | ExcludedWorkerCount          | The count of workers in excluded list.                                                    |
+    | ManuallyExcludedWorkerCount  | The count of workers in manually excluded list.                                           |
     | AvailableWorkerCount         | The count of workers in available list.                                                   |
     | ShutdownWorkerCount          | The count of workers in shutdown list.                                                    |
     | DecommissionWorkerCount      | The count of workers in decommission list.                                                |
     | IsActiveMaster               | Whether the current master is active.                                                     |
     | RatisApplyCompletedIndex     | The ApplyCompletedIndex of the current master node in HA mode.                            |
     | RatisApplyCompletedIndexDiff | The difference value of ApplyCompletedIndex of the master nodes in HA mode.               |
+    | RatisApplyLag                | The number of log entries committed but not yet applied on the current master in HA mode. |
     | PartitionSize                | The size of estimated shuffle partition.                                                  |
     | OfferSlotsTime               | The time for masters to handle `RequestSlots` request when registering shuffle.           |
     | RequestSlotsFailed           | The count of failed `RequestSlots` requests, labeled by the failure status code.           |
@@ -153,6 +156,10 @@ These metrics are exposed by Celeborn master.
     | diskBytesWritten  | The amount of disk files consumption by each user.  |
     | hdfsFileCount     | The count of hdfs files consumption by each user.   |
     | hdfsBytesWritten  | The amount of hdfs files consumption by each user.  |
+    | s3FileCount       | The count of s3 files consumption by each user. Registered once the user has s3 consumption.     |
+    | s3BytesWritten    | The amount of s3 files consumption by each user. Registered once the user has s3 consumption.    |
+    | ossFileCount      | The count of oss files consumption by each user. Registered once the user has oss consumption.   |
+    | ossBytesWritten   | The amount of oss files consumption by each user. Registered once the user has oss consumption.  |
 
   - namespace=ThreadPool
     - **notes:**
@@ -172,6 +179,29 @@ These metrics are exposed by Celeborn master.
     | thread_count                 | The thread count of current thread group.                                                                                   |
     | thread_is_terminated_count   | The terminated thread count of current thread group.                                                                        |
     | thread_is_shutdown_count     | The shutdown thread count of current thread group.                                                                          |
+
+  - namespace=application
+    - **notes:**
+        - These are client-side metrics forwarded to the master via application heartbeats. They are exposed on the master's Prometheus endpoint when `celeborn.metrics.master.clientMetrics.enabled` is true and `celeborn.client.metrics.appLabels` is set on the client.
+        - Gauge values are aggregated (summed) across all reporting applications that share the same label set.
+        - Counter values are totals per label set, summed across all applications that share it. Clients report cumulative values, and the master adds only the growth since each application's last report, so duplicated or late heartbeats are not counted twice and a total never decreases when an application finishes.
+        - A counter series is dropped once the last application with its label set has finished and `celeborn.metrics.master.clientMetrics.removedApp.retention` has passed. If the label set reports again later, its total starts over. After a master restart, each running application's next report is counted in full, which can show as a one-time spike.
+        - On shutdown, applications send a final heartbeat so their last counter increments are reported.
+        - Each dashboard panel shows two series per label set: the per-minute `rate()` on the left axis and the total count on the right axis. The total count also shows increments that `rate()` misses, such as those of an application that starts and finishes between two scrapes.
+    
+    | Metric Name                      | Description                                                                                                                 |
+    |----------------------------------|-----------------------------------------------------------------------------------------------------------------------------|
+    | ClientActiveShuffleCount         | The number of active shuffles on the client.                                                                                |
+    | ClientExcludedWorkerCount        | The number of workers excluded by the client.                                                                               |
+    | ClientShuttingWorkerCount        | The number of workers in shutting-down state as seen by the client.                                                         |
+    | ClientRegisteredShuffleCount     | The count of shuffles registered by the client.                                                                             |
+    | ClientReviveCount                | The count of partitions revived by the client because of push failures or partition splits.                                 |
+    | ClientShuffleFetchFailureCount   | The count of shuffle fetch failures accepted by the client.                                                                 |
+    | ClientStageRerunCount            | The count of stage reruns triggered by the client from fetch failures or barrier stage failures.                            |
+    | ClientShuffleDataLostCount       | The count of shuffle data loss events detected by the client during commit.                                                 |
+    | ClientReserveSlotsFailureCount   | The count of times the client failed to reserve slots on workers after all retries.                                         |
+    | ClientRequestSlotsFailureCount   | The count of slot requests from the client to the master that failed after retry.                                           |
+    | ClientCommitFilesFailureCount    | The count of CommitFiles requests to workers that failed after all retries.                                                 |
 
 #### Worker
 These metrics are exposed by Celeborn worker.
@@ -233,11 +263,12 @@ These metrics are exposed by Celeborn worker.
     | FlushS3DataTime                        | The time for a worker to write a buffer to s3 storage.                                                          |
     | CommitFilesTime                        | The time for a worker to flush buffers and close files related to specified shuffle.                            |
     | CommitFilesFailCount                   | The count of commit files request failed in current worker.                                                     |
-    | SlotsAllocated                         | Slots allocated in last hour.                                                                                   |
+    | SlotsAllocated                         | Cumulative number of slots successfully reserved by the worker, including primary and replica slots.            |
+    | ReserveSlotsFailCount                  | The count of failed slot reservation requests, counted once per request rather than per slot.                  |
     | ActiveSlotsCount                       | The number of slots currently being used in a worker.                                                           |
     | ReserveSlotsTime                       | ReserveSlots means acquire a disk buffer and record partition location.                                         |
     | ActiveConnectionCount                  | The count of active network connection.                                                                         |
-    | NettyMemory                            | The total amount of off-heap memory used by celeborn worker.                                                    |
+    | NettyMemory                            | Direct memory usage in bytes reported by Netty's `PlatformDependent.usedDirectMemory()`.                        |
     | SortTime                               | The time for a worker to sort a shuffle file.                                                                   |
     | SortMemory                             | The memory used by sorting shuffle files.                                                                       |
     | SortingFiles                           | The count of sorting shuffle files.                                                                             |
@@ -259,9 +290,12 @@ These metrics are exposed by Celeborn worker.
     | DeviceOSTotalBytes                     | The total usable space of OS for device monitor.                                                                |
     | DeviceCelebornFreeBytes                | The actual usable space of Celeborn for device.                                                                 |
     | DeviceCelebornTotalBytes               | The total space of Celeborn for device.                                                                         |
+    | DiskStatus                             | The status of the disk on the worker. 0:HEALTHY 1:READ_OR_WRITE_FAILURE 2:IO_HANG 3:HIGH_DISK_USAGE 4:CRITICAL_ERROR. Label: mountpoint |
+    | UnhealthyDiskCount                     | The number of disks whose status is not HEALTHY on the worker.                                                  |
     | PotentialConsumeSpeed                  | The speed of potential consumption for congestion control.                                                      |
     | UserProduceSpeed                       | The speed of user production for congestion control.                                                            |
     | WorkerConsumeSpeed                     | The speed of worker consumption for congestion control.                                                         |
+    | WorkerCongested                        | 1 means worker-level congestion control is active, and 0 means it is inactive. The state is entered when either pending bytes or the total worker production rate exceeds its high watermark, and is cleared once both are below their respective low watermarks. Individual CONGESTED responses still depend on the user's production rate. This gauge is emitted only when celeborn.worker.congestionControl.enabled is enabled. |
     | IsDecommissioningWorker                | 1 means worker decommissioning, 0 means not decommissioning.                                                    |
     | IsHighWorkload                         | 1 means worker high workload, 0 means not high workload.                                                        | 
     | UnreleasedShuffleCount                 | Unreleased shuffle count when worker is decommissioning.                                                        |
@@ -274,14 +308,14 @@ These metrics are exposed by Celeborn worker.
     | DirectMemoryUsageRatio                 | Ratio of direct memory used and max direct memory.                                                              |
     | RegisterWithMasterFailCount            | The count of failures in register with master request.                                                          |
     | FlushWorkingQueueSize                  | The size of flush working queue for mount point.                                                                |
-    | LocalFlushCount                        | The amount of data flushed to local.                                                                            |
-    | LocalFlushSize                         | The size of data flushed to local.                                                                              |
-    | HdfsFlushCount                         | The amount of data flushed to HDFS.                                                                             |
-    | HdfsFlushSize                          | The size of data flushed to HDFS.                                                                               |
-    | OssFlushCount                          | The amount of data flushed to OSS.                                                                              |
-    | OssFlushSize                           | The size of data flushed to OSS.                                                                                |
-    | S3FlushCount                           | The amount of data flushed to S3.                                                                               |
-    | S3FlushSize                            | The size of data flushed to S3.                                                                                 |
+    | LocalFlushCount                        | The number of flushes to local storage.                                                                         |
+    | LocalFlushSize                         | The number of bytes flushed to local storage.                                                                   |
+    | HdfsFlushCount                         | The number of flushes to HDFS.                                                                                  |
+    | HdfsFlushSize                          | The number of bytes flushed to HDFS.                                                                            |
+    | OssFlushCount                          | The number of flushes to OSS.                                                                                   |
+    | OssFlushSize                           | The number of bytes flushed to OSS.                                                                             |
+    | S3FlushCount                           | The number of flushes to S3.                                                                                    |
+    | S3FlushSize                            | The number of bytes flushed to S3.                                                                              |
     | MetadataOperationStatusCount           | The count of metadata DB operations performed by the worker |
     | push_usedHeapMemory                    |                                                                                                                 |
     | push_usedDirectMemory                  |                                                                                                                 |
@@ -388,6 +422,10 @@ These metrics are exposed by Celeborn worker.
     | diskBytesWritten  | The amount of disk files consumption by each user.  |
     | hdfsFileCount     | The count of hdfs files consumption by each user.   |
     | hdfsBytesWritten  | The amount of hdfs files consumption by each user.  |
+    | s3FileCount       | The count of s3 files consumption by each user.     |
+    | s3BytesWritten    | The amount of s3 files consumption by each user.    |
+    | ossFileCount      | The count of oss files consumption by each user.    |
+    | ossBytesWritten   | The amount of oss files consumption by each user.   |
 
   - namespace=ThreadPool
     - **notes:**

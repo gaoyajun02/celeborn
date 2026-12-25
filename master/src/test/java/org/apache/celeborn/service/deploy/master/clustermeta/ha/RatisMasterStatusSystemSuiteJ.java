@@ -25,11 +25,22 @@ import java.io.File;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.util.*;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import scala.Tuple2;
 
 import com.google.common.collect.Lists;
+import org.apache.ratis.protocol.TransferLeadershipRequest;
+import org.apache.ratis.rpc.CallId;
+import org.apache.ratis.util.LifeCycle;
 import org.junit.*;
 import org.mockito.Mockito;
 
@@ -38,9 +49,13 @@ import org.apache.celeborn.common.client.MasterClient;
 import org.apache.celeborn.common.client.MasterNotLeaderException;
 import org.apache.celeborn.common.exception.CelebornRuntimeException;
 import org.apache.celeborn.common.identity.UserIdentifier;
+import org.apache.celeborn.common.meta.ApplicationMeta;
 import org.apache.celeborn.common.meta.DiskInfo;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
+import org.apache.celeborn.common.metrics.WorkerStats;
+import org.apache.celeborn.common.metrics.source.NamedGauge;
+import org.apache.celeborn.common.network.CelebornRackResolver;
 import org.apache.celeborn.common.network.sasl.SaslCredentials;
 import org.apache.celeborn.common.network.sasl.SaslTestBase;
 import org.apache.celeborn.common.network.sasl.SecretRegistry;
@@ -57,6 +72,7 @@ import org.apache.celeborn.common.rpc.RpcEnv;
 import org.apache.celeborn.common.rpc.netty.NettyRpcEndpointRef;
 import org.apache.celeborn.common.util.Utils;
 import org.apache.celeborn.common.util.Utils$;
+import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource;
 import org.apache.celeborn.service.deploy.master.MasterSecretRegistryImpl;
 import org.apache.celeborn.service.deploy.master.clustermeta.AbstractMetaManager;
 import org.apache.celeborn.service.deploy.master.clustermeta.ResourceProtos;
@@ -108,6 +124,16 @@ public class RatisMasterStatusSystemSuiteJ {
   public static void resetRaftServer(
       CelebornConf conf1, CelebornConf conf2, CelebornConf conf3, boolean sslEnabled)
       throws IOException, InterruptedException {
+    resetRaftServer(conf1, conf2, conf3, sslEnabled, new ApplicationMetricsSource[3]);
+  }
+
+  public static void resetRaftServer(
+      CelebornConf conf1,
+      CelebornConf conf2,
+      CelebornConf conf3,
+      boolean sslEnabled,
+      ApplicationMetricsSource[] metricsSources)
+      throws IOException, InterruptedException {
     Mockito.when(mockRpcEnv.setupEndpointRef(Mockito.any(), Mockito.any()))
         .thenReturn(mockRpcEndpoint);
     when(mockRpcEnv.setupEndpointRef(any(), any())).thenReturn(dummyRef);
@@ -119,9 +145,22 @@ public class RatisMasterStatusSystemSuiteJ {
 
     while (!serversStarted) {
       try {
-        STATUSSYSTEM1 = new HAMasterMetaManager(mockRpcEnv, conf1);
-        STATUSSYSTEM2 = new HAMasterMetaManager(mockRpcEnv, conf2);
-        STATUSSYSTEM3 = new HAMasterMetaManager(mockRpcEnv, conf3);
+        // Re-point each server to a fresh storage directory on retry. Ratis releases the storage
+        // directory lock asynchronously on close(), so a failed attempt (e.g. a random ratis port
+        // collision) can leave the previous directory locked. Reusing the same directory on retry
+        // then fails with "directory is already locked"; allocating a clean directory each time
+        // avoids contending for a lock that has not been released yet. Skip this on the first
+        // attempt: callers already configure a fresh directory when building conf1/2/3, so
+        // reconfiguring here would orphan that just-created (empty) directory.
+        if (retryCount > 0) {
+          configureServerConf(conf1, 1);
+          configureServerConf(conf2, 2);
+          configureServerConf(conf3, 3);
+        }
+
+        STATUSSYSTEM1 = newStatusSystem(conf1, metricsSources[0]);
+        STATUSSYSTEM2 = newStatusSystem(conf2, metricsSources[1]);
+        STATUSSYSTEM3 = newStatusSystem(conf3, metricsSources[2]);
 
         MetaHandler handler1 = new MetaHandler(STATUSSYSTEM1);
         MetaHandler handler2 = new MetaHandler(STATUSSYSTEM2);
@@ -131,7 +170,8 @@ public class RatisMasterStatusSystemSuiteJ {
         String id2 = UUID.randomUUID().toString();
         String id3 = UUID.randomUUID().toString();
 
-        int ratisPort1 = Utils$.MODULE$.selectRandomInt(1024, 65535);
+        int ratisPort1 =
+            Utils$.MODULE$.selectRandomInt(1024, Utils$.MODULE$.MAX_SELECTABLE_PORT() - 2);
         int ratisPort2 = ratisPort1 + 1;
         int ratisPort3 = ratisPort2 + 1;
 
@@ -193,6 +233,11 @@ public class RatisMasterStatusSystemSuiteJ {
     }
   }
 
+  private static HAMasterMetaManager newStatusSystem(
+      CelebornConf conf, ApplicationMetricsSource metricsSource) {
+    return new HAMasterMetaManager(mockRpcEnv, conf, new CelebornRackResolver(conf), metricsSource);
+  }
+
   @Test
   public void testLeaderAvailable() {
     boolean hasLeader =
@@ -237,6 +282,7 @@ public class RatisMasterStatusSystemSuiteJ {
   private static final int REPLICATEPORT1 = 1114;
   private static final int INTERNALPORT1 = 1115;
   private static final String NETWORK_LOCATION1 = "networkLocation1";
+  private static final String REGISTRATION_ID1 = "registration-1";
   private static final Map<String, DiskInfo> disks1 = new HashMap<>();
   private static final Map<UserIdentifier, ResourceConsumption> userResourceConsumption1 =
       new HashMap<>();
@@ -248,6 +294,7 @@ public class RatisMasterStatusSystemSuiteJ {
   private static final int REPLICATEPORT2 = 2114;
   private static final int INTERNALPORT2 = 2115;
   private static final String NETWORK_LOCATION2 = "networkLocation2";
+  private static final String REGISTRATION_ID2 = "registration-2";
   private static final Map<String, DiskInfo> disks2 = new HashMap<>();
   private static final Map<UserIdentifier, ResourceConsumption> userResourceConsumption2 =
       new HashMap<>();
@@ -259,6 +306,7 @@ public class RatisMasterStatusSystemSuiteJ {
   private static final int REPLICATEPORT3 = 3114;
   private static final int INTERNALPORT3 = 3115;
   private static final String NETWORK_LOCATION3 = "networkLocation3";
+  private static final String REGISTRATION_ID3 = "registration-3";
   private static final Map<String, DiskInfo> disks3 = new HashMap<>();
   private static final Map<UserIdentifier, ResourceConsumption> userResourceConsumption3 =
       new HashMap<>();
@@ -297,6 +345,82 @@ public class RatisMasterStatusSystemSuiteJ {
   }
 
   @Test
+  public void testConcurrentApplicationRegistrationSurvivesLeaderChange() throws Exception {
+    HAMasterMetaManager leader = pickLeaderStatusSystem();
+    assertNotNull(leader);
+    String appId = "registration-race-" + UUID.randomUUID();
+    CyclicBarrier start = new CyclicBarrier(2);
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    List<Future<Boolean>> registrations = new ArrayList<>();
+    try {
+      for (String secret : Arrays.asList("first-secret", "second-secret")) {
+        registrations.add(
+            executor.submit(
+                () -> {
+                  start.await(10, TimeUnit.SECONDS);
+                  try {
+                    leader.handleApplicationMeta(new ApplicationMeta(appId, secret));
+                    return true;
+                  } catch (CelebornRuntimeException e) {
+                    assertTrue(e.getMessage(), e.getMessage().contains("already registered"));
+                    return false;
+                  }
+                }));
+      }
+      boolean first = registrations.get(0).get(30, TimeUnit.SECONDS);
+      boolean second = registrations.get(1).get(30, TimeUnit.SECONDS);
+      assertTrue("Exactly one registration must succeed", first ^ second);
+      String secret = first ? "first-secret" : "second-secret";
+      HAMasterMetaManager[] systems = {STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3};
+      waitFor(
+          () ->
+              Arrays.stream(systems)
+                  .allMatch(
+                      s ->
+                          s.applicationMetas.containsKey(appId)
+                              && secret.equals(s.applicationMetas.get(appId).secret())),
+          "the winning registration on every master");
+
+      HAMasterMetaManager nextLeader = leader == STATUSSYSTEM1 ? STATUSSYSTEM2 : STATUSSYSTEM1;
+      transferLeadership(leader.getRatisServer(), nextLeader.getRatisServer());
+      for (String duplicateSecret : Arrays.asList(secret, "another-secret")) {
+        ResourceProtos.ResourceResponse response =
+            nextLeader
+                .getRatisServer()
+                .submitRequest(
+                    ResourceProtos.ResourceRequest.newBuilder()
+                        .setCmdType(ResourceProtos.Type.ApplicationMeta)
+                        .setRequestId(getNewReqeustId())
+                        .setApplicationMetaRequest(
+                            ResourceProtos.ApplicationMetaRequest.newBuilder()
+                                .setAppId(appId)
+                                .setSecret(duplicateSecret))
+                        .build());
+        assertFalse(response.getSuccess());
+        assertEquals(ResourceProtos.Status.ALREADY_EXISTS, response.getStatus());
+        CelebornRuntimeException failure =
+            assertThrows(
+                CelebornRuntimeException.class,
+                () ->
+                    nextLeader.handleApplicationMeta(new ApplicationMeta(appId, duplicateSecret)));
+        assertTrue(failure.getMessage().contains("already registered"));
+      }
+      // Rejections must neither replace the secret nor stop any replica from applying later writes.
+      String nextAppId = appId + "-next";
+      nextLeader.handleApplicationMeta(new ApplicationMeta(nextAppId, "next-secret"));
+      waitFor(
+          () -> Arrays.stream(systems).allMatch(s -> s.applicationMetas.containsKey(nextAppId)),
+          "a registration after the rejected duplicates on every master");
+      for (HAMasterMetaManager system : systems) {
+        assertEquals(secret, system.applicationMetas.get(appId).secret());
+      }
+    } finally {
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
   public void testRaftSystemException() throws Exception {
     AbstractMetaManager statusSystem = pickLeaderStatusSystem();
     Assert.assertNotNull(statusSystem);
@@ -312,6 +436,7 @@ public class RatisMasterStatusSystemSuiteJ {
           NETWORK_LOCATION1,
           disks1,
           userResourceConsumption1,
+          REGISTRATION_ID1,
           getNewReqeustId());
       fail();
     } catch (CelebornRuntimeException e) {
@@ -336,6 +461,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -347,6 +473,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -358,6 +485,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
     Thread.sleep(3000L);
 
@@ -424,6 +552,7 @@ public class RatisMasterStatusSystemSuiteJ {
         workerInfo1.networkLocation(),
         workerInfo1.diskInfos(),
         workerInfo1.userResourceConsumption(),
+        workerInfo1.registrationId(),
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         workerInfo2.host(),
@@ -435,6 +564,7 @@ public class RatisMasterStatusSystemSuiteJ {
         workerInfo2.networkLocation(),
         workerInfo2.diskInfos(),
         workerInfo2.userResourceConsumption(),
+        workerInfo2.registrationId(),
         getNewReqeustId());
 
     statusSystem.handleWorkerExclude(
@@ -477,6 +607,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -488,6 +619,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -499,10 +631,17 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     statusSystem.handleWorkerLost(
-        HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1, getNewReqeustId());
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        REGISTRATION_ID1,
+        getNewReqeustId());
     Thread.sleep(3000L);
 
     Assert.assertEquals(2, STATUSSYSTEM1.workersMap.size());
@@ -529,6 +668,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -540,6 +680,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -551,6 +692,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     WorkerInfo workerInfo1 =
@@ -637,6 +779,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -648,6 +791,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -659,6 +803,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
     Thread.sleep(3000L);
 
@@ -727,6 +872,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -738,6 +884,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -749,6 +896,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     Thread.sleep(3000L);
@@ -793,6 +941,335 @@ public class RatisMasterStatusSystemSuiteJ {
     Assert.assertTrue(STATUSSYSTEM3.registeredAppAndShuffles.isEmpty());
   }
 
+  private static void waitFor(BooleanSupplier condition, String description)
+      throws InterruptedException {
+    long deadline = System.currentTimeMillis() + 30_000L;
+    while (!condition.getAsBoolean()) {
+      if (System.currentTimeMillis() > deadline) {
+        fail("Timed out waiting for " + description);
+      }
+      Thread.sleep(100L);
+    }
+  }
+
+  private static void transferLeadership(HARaftServer from, HARaftServer to) throws Exception {
+    from.getServer()
+        .transferLeadership(
+            new TransferLeadershipRequest(
+                from.getClientId(),
+                from.getServer().getId(),
+                from.getGroupId(),
+                CallId.getAndIncrement(),
+                to.getServer().getId(),
+                30_000L));
+    // The shared cluster must accept writes before the next test starts.
+    waitFor(
+        () -> {
+          try {
+            return to.isLeader()
+                && to.getServer().getDivision(to.getGroupId()).getInfo().isLeaderReady();
+          } catch (IOException e) {
+            return false;
+          }
+        },
+        "new leader to accept writes");
+    // isLeader() trusts a cached LEADER role, so force a refresh on the old leader to make sure
+    // it has observed the step-down (and fired its leadership listeners) before asserting.
+    waitFor(
+        () -> {
+          from.updateServerRole();
+          return !from.isLeader();
+        },
+        "old leader to observe step-down");
+  }
+
+  /** A freshly elected leader rejects writes until it has committed an entry in its term. */
+  private static void submitWhenLeaderReady(Runnable submit) throws InterruptedException {
+    waitFor(
+        () -> {
+          try {
+            submit.run();
+            return true;
+          } catch (CelebornRuntimeException e) {
+            return false;
+          }
+        },
+        "new leader to accept writes");
+  }
+
+  @Test
+  public void testWorkerStatsRemovedOnFormerLeaderAcrossLeadershipChanges() throws Exception {
+    HARaftServer[] servers = {RATISSERVER1, RATISSERVER2, RATISSERVER3};
+    HAMasterMetaManager[] systems = {STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3};
+    int a = RATISSERVER1.isLeader() ? 0 : (RATISSERVER2.isLeader() ? 1 : 2);
+    int b = (a + 1) % 3;
+    WorkerInfo worker = new WorkerInfo(HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1);
+    submitWhenLeaderReady(
+        () ->
+            systems[a].handleRegisterWorker(
+                HOSTNAME1,
+                RPCPORT1,
+                PUSHPORT1,
+                FETCHPORT1,
+                REPLICATEPORT1,
+                INTERNALPORT1,
+                NETWORK_LOCATION1,
+                disks1,
+                userResourceConsumption1,
+                REGISTRATION_ID1,
+                getNewReqeustId()));
+    waitFor(
+        () -> Arrays.stream(systems).allMatch(s -> s.workerStats.containsKey(worker)),
+        "worker registration on every master");
+
+    AtomicReference<WorkerStats> statsRef = systems[a].workerStats.get(worker);
+    WorkerStats stats = new WorkerStats(scala.collection.immutable.Map$.MODULE$.empty());
+    statsRef.set(stats);
+    assertNull("Observations must stay local", systems[b].workerStats.get(worker).get());
+
+    transferLeadership(servers[a], servers[b]);
+    submitWhenLeaderReady(
+        () ->
+            systems[b].handleWorkerLost(
+                HOSTNAME1,
+                RPCPORT1,
+                PUSHPORT1,
+                FETCHPORT1,
+                REPLICATEPORT1,
+                REGISTRATION_ID1,
+                getNewReqeustId()));
+    waitFor(
+        () ->
+            Arrays.stream(systems)
+                .allMatch(
+                    s ->
+                        !s.workersMap.containsKey(worker.toUniqueId())
+                            && !s.workerStats.containsKey(worker)),
+        "worker loss and local cache cleanup on every master");
+    transferLeadership(servers[b], servers[a]);
+    statsRef.set(stats);
+    assertFalse(systems[a].workersMap.containsKey(worker.toUniqueId()));
+    assertFalse(
+        "Old heartbeats must not restore stats on the returning leader",
+        systems[a].workerStats.containsKey(worker));
+  }
+
+  private static final Map<String, String> CLIENT_LABELS =
+      Collections.singletonMap("team", "data-eng");
+
+  private void heartbeatWithGauge(HAMasterMetaManager leader, String appId, long value)
+      throws InterruptedException {
+    Map<String, Long> gauges = Collections.singletonMap("ClientActiveShuffleCount", value);
+    submitWhenLeaderReady(
+        () ->
+            leader.handleAppHeartbeat(
+                appId,
+                1,
+                1,
+                1,
+                1,
+                new HashMap<>(),
+                new HashMap<>(),
+                System.currentTimeMillis(),
+                gauges,
+                new HashMap<>(),
+                CLIENT_LABELS,
+                getNewReqeustId()));
+  }
+
+  /** Sum of the client gauge across apps as exported by the source, or null if not exported. */
+  private static Long exportedGauge(ApplicationMetricsSource source) {
+    // Use one snapshot because application removal can empty the source between reads.
+    scala.collection.immutable.List<NamedGauge<?>> gauges = source.gauges();
+    if (gauges.isEmpty()) {
+      return null;
+    }
+    return ((Number) gauges.head().gauge().getValue()).longValue();
+  }
+
+  private static void waitForAllMasters(ApplicationMetricsSource[] sources, Long expected)
+      throws InterruptedException {
+    waitFor(
+        () -> Arrays.stream(sources).allMatch(s -> Objects.equals(exportedGauge(s), expected)),
+        "all masters to export " + expected);
+  }
+
+  @Test
+  public void testClientMetricsReplicatedAcrossLeadershipChanges() throws Exception {
+    ApplicationMetricsSource[] sources = new ApplicationMetricsSource[3];
+    try {
+      CelebornConf metricsConf = new CelebornConf();
+      metricsConf.set(CelebornConf.MASTER_CLIENT_METRICS_ENABLED().key(), "true");
+      for (int i = 0; i < 3; i++) {
+        sources[i] = new ApplicationMetricsSource(metricsConf);
+      }
+      resetRaftServer(
+          configureServerConf(new CelebornConf(), 1),
+          configureServerConf(new CelebornConf(), 2),
+          configureServerConf(new CelebornConf(), 3),
+          false,
+          sources);
+      HARaftServer[] servers = {RATISSERVER1, RATISSERVER2, RATISSERVER3};
+      HAMasterMetaManager[] systems = {STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3};
+
+      int a = RATISSERVER1.isLeader() ? 0 : (RATISSERVER2.isLeader() ? 1 : 2);
+      int b = (a + 1) % 3;
+
+      // A heartbeat reaching leader A is applied on every master.
+      heartbeatWithGauge(systems[a], APPID1, 7);
+      waitForAllMasters(sources, 7L);
+
+      // Leadership moves to B; B's heartbeats keep every master, including A, up to date.
+      transferLeadership(servers[a], servers[b]);
+      heartbeatWithGauge(systems[b], APPID1, 5);
+      waitForAllMasters(sources, 5L);
+
+      // The app terminates on B: the replicated AppLost removes it from every master.
+      submitWhenLeaderReady(() -> systems[b].handleAppLost(APPID1, getNewReqeustId()));
+      waitForAllMasters(sources, null);
+
+      // A becomes leader again: a late heartbeat from the terminated app stays ignored on every
+      // master, while live apps are tracked.
+      transferLeadership(servers[b], servers[a]);
+      heartbeatWithGauge(systems[a], APPID1, 9);
+      heartbeatWithGauge(systems[a], "appId2", 4);
+      waitForAllMasters(sources, 4L);
+    } finally {
+      for (ApplicationMetricsSource source : sources) {
+        if (source != null) {
+          source.destroy();
+        }
+      }
+      // Restart the shared cluster without the metrics sources.
+      resetRaftServer(
+          configureServerConf(new CelebornConf(), 1),
+          configureServerConf(new CelebornConf(), 2),
+          configureServerConf(new CelebornConf(), 3),
+          false);
+    }
+  }
+
+  @Test
+  public void testHeartbeatDelayedPastRetentionIsClearedByNextAppLost() throws Exception {
+    ApplicationMetricsSource[] sources = new ApplicationMetricsSource[3];
+    try {
+      CelebornConf metricsConf = new CelebornConf();
+      metricsConf.set(CelebornConf.MASTER_CLIENT_METRICS_ENABLED().key(), "true");
+      metricsConf.set(CelebornConf.MASTER_CLIENT_METRICS_REMOVED_APP_RETENTION().key(), "500ms");
+      for (int i = 0; i < 3; i++) {
+        sources[i] = new ApplicationMetricsSource(metricsConf);
+      }
+      resetRaftServer(
+          configureServerConf(new CelebornConf(), 1),
+          configureServerConf(new CelebornConf(), 2),
+          configureServerConf(new CelebornConf(), 3),
+          false,
+          sources);
+      HAMasterMetaManager[] systems = {STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3};
+      HAMasterMetaManager leader = pickLeaderStatusSystem();
+
+      heartbeatWithGauge(leader, APPID1, 7);
+      waitForAllMasters(sources, 7L);
+      submitWhenLeaderReady(() -> leader.handleAppLost(APPID1, getNewReqeustId()));
+      waitForAllMasters(sources, null);
+
+      // Once the removed-app retention has passed, a heartbeat that was delayed in flight is
+      // no longer rejected and re-creates the series on every master.
+      Thread.sleep(1_500L);
+      heartbeatWithGauge(leader, APPID1, 3);
+      waitForAllMasters(sources, 3L);
+
+      // It cannot leak: the same entry puts the app back into appHeartbeatTime on every master,
+      // so the leader's timeout checker will lose it again, which clears it everywhere.
+      Assert.assertTrue(
+          Arrays.stream(systems).allMatch(s -> s.appHeartbeatTime.containsKey(APPID1)));
+      submitWhenLeaderReady(() -> leader.handleAppLost(APPID1, getNewReqeustId()));
+      waitForAllMasters(sources, null);
+    } finally {
+      for (ApplicationMetricsSource source : sources) {
+        if (source != null) {
+          source.destroy();
+        }
+      }
+      // Restart the shared cluster without the metrics sources.
+      resetRaftServer(
+          configureServerConf(new CelebornConf(), 1),
+          configureServerConf(new CelebornConf(), 2),
+          configureServerConf(new CelebornConf(), 3),
+          false);
+    }
+  }
+
+  /** A metrics source that fails on every call, to exercise the apply-path guardrails. */
+  private static class FailingMetricsSource extends ApplicationMetricsSource {
+    FailingMetricsSource(CelebornConf conf) {
+      super(conf);
+    }
+
+    @Override
+    public void updateApplicationMetrics(
+        String appId,
+        Map<String, String> metricLabels,
+        Map<String, Long> gauges,
+        Map<String, Long> counters) {
+      throw new IllegalArgumentException("injected update failure");
+    }
+
+    @Override
+    public void removeApplicationMetrics(String appId) {
+      throw new IllegalStateException("injected remove failure");
+    }
+  }
+
+  @Test
+  public void testClientMetricsFailureDoesNotBreakRatisApply() throws Exception {
+    ApplicationMetricsSource[] sources = new ApplicationMetricsSource[3];
+    try {
+      CelebornConf metricsConf = new CelebornConf();
+      metricsConf.set(CelebornConf.MASTER_CLIENT_METRICS_ENABLED().key(), "true");
+      for (int i = 0; i < 3; i++) {
+        sources[i] = new FailingMetricsSource(metricsConf);
+      }
+      resetRaftServer(
+          configureServerConf(new CelebornConf(), 1),
+          configureServerConf(new CelebornConf(), 2),
+          configureServerConf(new CelebornConf(), 3),
+          false,
+          sources);
+      HAMasterMetaManager[] systems = {STATUSSYSTEM1, STATUSSYSTEM2, STATUSSYSTEM3};
+      HAMasterMetaManager leader = pickLeaderStatusSystem();
+
+      // An exception escaping the apply would terminate every master on the same entry.
+      heartbeatWithGauge(leader, APPID1, 7);
+      waitFor(
+          () -> Arrays.stream(systems).allMatch(s -> s.appHeartbeatTime.containsKey(APPID1)),
+          "heartbeat to be applied on every master");
+
+      submitWhenLeaderReady(() -> leader.handleAppLost(APPID1, getNewReqeustId()));
+      waitFor(
+          () -> Arrays.stream(systems).noneMatch(s -> s.appHeartbeatTime.containsKey(APPID1)),
+          "AppLost to be applied on every master");
+
+      // The state machine keeps applying later entries.
+      heartbeatWithGauge(leader, "appId2", 4);
+      waitFor(
+          () -> Arrays.stream(systems).allMatch(s -> s.appHeartbeatTime.containsKey("appId2")),
+          "later heartbeat to be applied on every master");
+    } finally {
+      for (ApplicationMetricsSource source : sources) {
+        if (source != null) {
+          source.destroy();
+        }
+      }
+      // Restart the shared cluster without the metrics sources.
+      resetRaftServer(
+          configureServerConf(new CelebornConf(), 1),
+          configureServerConf(new CelebornConf(), 2),
+          configureServerConf(new CelebornConf(), 3),
+          false);
+    }
+  }
+
   @Test
   public void testHandleUnRegisterShuffle() throws InterruptedException {
     AbstractMetaManager statusSystem = pickLeaderStatusSystem();
@@ -808,6 +1285,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -819,6 +1297,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -830,6 +1309,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     WorkerInfo workerInfo1 =
@@ -889,6 +1369,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -900,6 +1381,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -911,6 +1393,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     WorkerInfo workerInfo1 =
@@ -977,7 +1460,18 @@ public class RatisMasterStatusSystemSuiteJ {
 
     long dummy = 1235L;
     statusSystem.handleAppHeartbeat(
-        APPID1, 1, 1, 1, 1, new HashMap<>(), new HashMap<>(), dummy, getNewReqeustId());
+        APPID1,
+        1,
+        1,
+        1,
+        1,
+        new HashMap<>(),
+        new HashMap<>(),
+        dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
+        getNewReqeustId());
     Thread.sleep(3000L);
     Assert.assertEquals(Long.valueOf(dummy), STATUSSYSTEM1.appHeartbeatTime.get(APPID1));
     Assert.assertEquals(Long.valueOf(dummy), STATUSSYSTEM2.appHeartbeatTime.get(APPID1));
@@ -985,7 +1479,18 @@ public class RatisMasterStatusSystemSuiteJ {
 
     String appId2 = "app02";
     statusSystem.handleAppHeartbeat(
-        appId2, 1, 1, 2, 2, new HashMap<>(), new HashMap<>(), dummy, getNewReqeustId());
+        appId2,
+        1,
+        1,
+        2,
+        2,
+        new HashMap<>(),
+        new HashMap<>(),
+        dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
+        getNewReqeustId());
     Thread.sleep(3000L);
 
     Assert.assertEquals(Long.valueOf(dummy), STATUSSYSTEM1.appHeartbeatTime.get(appId2));
@@ -1012,6 +1517,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -1023,6 +1529,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -1034,6 +1541,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     statusSystem.handleWorkerHeartbeat(
@@ -1047,6 +1555,7 @@ public class RatisMasterStatusSystemSuiteJ {
         1,
         false,
         workerStatus,
+        REGISTRATION_ID1,
         getNewReqeustId());
     Thread.sleep(3000L);
 
@@ -1073,6 +1582,7 @@ public class RatisMasterStatusSystemSuiteJ {
         1,
         false,
         workerStatus,
+        REGISTRATION_ID2,
         getNewReqeustId());
     Thread.sleep(3000L);
 
@@ -1102,6 +1612,7 @@ public class RatisMasterStatusSystemSuiteJ {
         1,
         false,
         workerStatus,
+        REGISTRATION_ID1,
         getNewReqeustId());
     Thread.sleep(3000L);
 
@@ -1131,6 +1642,7 @@ public class RatisMasterStatusSystemSuiteJ {
         1,
         true,
         workerStatus,
+        REGISTRATION_ID1,
         getNewReqeustId());
     Thread.sleep(3000L);
     Assert.assertEquals(2, statusSystem.excludedWorkers.size());
@@ -1181,6 +1693,7 @@ public class RatisMasterStatusSystemSuiteJ {
           NETWORK_LOCATION1,
           disks1,
           userResourceConsumption1,
+          REGISTRATION_ID1,
           getNewReqeustId());
       statusSystem.handleRegisterWorker(
           HOSTNAME2,
@@ -1192,6 +1705,7 @@ public class RatisMasterStatusSystemSuiteJ {
           NETWORK_LOCATION2,
           disks2,
           userResourceConsumption2,
+          REGISTRATION_ID2,
           getNewReqeustId());
       statusSystem.handleRegisterWorker(
           HOSTNAME3,
@@ -1203,6 +1717,7 @@ public class RatisMasterStatusSystemSuiteJ {
           NETWORK_LOCATION3,
           disks3,
           userResourceConsumption3,
+          REGISTRATION_ID3,
           getNewReqeustId());
 
       Thread.sleep(3000L);
@@ -1219,6 +1734,7 @@ public class RatisMasterStatusSystemSuiteJ {
           1,
           false,
           workerStatus,
+          REGISTRATION_ID2,
           getNewReqeustId());
       Thread.sleep(3000L);
       Assert.assertEquals(1, statusSystem.excludedWorkers.size());
@@ -1241,6 +1757,7 @@ public class RatisMasterStatusSystemSuiteJ {
           1,
           false,
           workerStatus,
+          REGISTRATION_ID3,
           getNewReqeustId());
       Thread.sleep(3000L);
       Assert.assertEquals(2, statusSystem.excludedWorkers.size());
@@ -1264,6 +1781,7 @@ public class RatisMasterStatusSystemSuiteJ {
           1,
           false,
           workerStatus,
+          REGISTRATION_ID2,
           getNewReqeustId());
       Thread.sleep(3000L);
       Assert.assertEquals(1, statusSystem.excludedWorkers.size());
@@ -1286,6 +1804,7 @@ public class RatisMasterStatusSystemSuiteJ {
           1,
           false,
           workerStatus,
+          REGISTRATION_ID3,
           getNewReqeustId());
       Thread.sleep(3000L);
       Assert.assertEquals(0, statusSystem.excludedWorkers.size());
@@ -1308,6 +1827,7 @@ public class RatisMasterStatusSystemSuiteJ {
           1,
           true,
           workerStatus,
+          REGISTRATION_ID2,
           getNewReqeustId());
       Thread.sleep(3000L);
       Assert.assertEquals(1, statusSystem.excludedWorkers.size());
@@ -1330,6 +1850,7 @@ public class RatisMasterStatusSystemSuiteJ {
           1,
           true,
           workerStatus,
+          REGISTRATION_ID3,
           getNewReqeustId());
       Thread.sleep(3000L);
       // release 2 workers with high workload
@@ -1354,6 +1875,7 @@ public class RatisMasterStatusSystemSuiteJ {
           1,
           true,
           workerStatus,
+          REGISTRATION_ID2,
           getNewReqeustId());
       Thread.sleep(3000L);
       Assert.assertEquals(1, statusSystem.excludedWorkers.size());
@@ -1376,6 +1898,7 @@ public class RatisMasterStatusSystemSuiteJ {
           1,
           false,
           workerStatus,
+          REGISTRATION_ID3,
           getNewReqeustId());
       Thread.sleep(3000L);
       // release worker2
@@ -1399,6 +1922,7 @@ public class RatisMasterStatusSystemSuiteJ {
           1,
           true,
           workerStatus,
+          REGISTRATION_ID2,
           getNewReqeustId());
       Thread.sleep(3000L);
       Assert.assertEquals(2, statusSystem.excludedWorkers.size());
@@ -1425,6 +1949,7 @@ public class RatisMasterStatusSystemSuiteJ {
     STATUSSYSTEM1.registeredAppAndShuffles.clear();
     STATUSSYSTEM1.hostnameSet.clear();
     STATUSSYSTEM1.workersMap.clear();
+    STATUSSYSTEM1.workerStats.clear();
     STATUSSYSTEM1.availableWorkers.clear();
     STATUSSYSTEM1.appHeartbeatTime.clear();
     STATUSSYSTEM1.excludedWorkers.clear();
@@ -1433,6 +1958,7 @@ public class RatisMasterStatusSystemSuiteJ {
     STATUSSYSTEM2.registeredAppAndShuffles.clear();
     STATUSSYSTEM2.hostnameSet.clear();
     STATUSSYSTEM2.workersMap.clear();
+    STATUSSYSTEM2.workerStats.clear();
     STATUSSYSTEM2.availableWorkers.clear();
     STATUSSYSTEM2.appHeartbeatTime.clear();
     STATUSSYSTEM2.excludedWorkers.clear();
@@ -1441,6 +1967,7 @@ public class RatisMasterStatusSystemSuiteJ {
     STATUSSYSTEM3.registeredAppAndShuffles.clear();
     STATUSSYSTEM3.hostnameSet.clear();
     STATUSSYSTEM3.workersMap.clear();
+    STATUSSYSTEM3.workerStats.clear();
     STATUSSYSTEM3.availableWorkers.clear();
     STATUSSYSTEM3.appHeartbeatTime.clear();
     STATUSSYSTEM3.excludedWorkers.clear();
@@ -1516,6 +2043,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -1527,6 +2055,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -1538,6 +2067,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     List<WorkerInfo> failedWorkers = new ArrayList<>();
@@ -1580,6 +2110,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -1591,6 +2122,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -1602,6 +2134,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     WorkerInfo workerInfo1 =
@@ -1619,7 +2152,13 @@ public class RatisMasterStatusSystemSuiteJ {
     unavailableWorkers.add(workerInfo1);
 
     statusSystem.handleWorkerLost(
-        HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1, getNewReqeustId());
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        REGISTRATION_ID1,
+        getNewReqeustId());
     statusSystem.handleReportWorkerUnavailable(unavailableWorkers, getNewReqeustId());
 
     Thread.sleep(3000L);
@@ -1667,28 +2206,94 @@ public class RatisMasterStatusSystemSuiteJ {
 
     Long dummy = 1235L;
     statusSystem.handleAppHeartbeat(
-        APPID1, 10000000000l, 1, 1, 1, new HashMap<>(), new HashMap<>(), dummy, getNewReqeustId());
+        APPID1,
+        10000000000l,
+        1,
+        1,
+        1,
+        new HashMap<>(),
+        new HashMap<>(),
+        dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
+        getNewReqeustId());
     String appId2 = "app02";
     statusSystem.handleAppHeartbeat(
-        appId2, 1, 1, 2, 2, new HashMap<>(), new HashMap<>(), dummy, getNewReqeustId());
+        appId2,
+        1,
+        1,
+        2,
+        2,
+        new HashMap<>(),
+        new HashMap<>(),
+        dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
+        getNewReqeustId());
 
     // Max size
     statusSystem.handleUpdatePartitionSize();
     Assert.assertEquals(statusSystem.estimatedPartitionSize, conf.maxPartitionSizeToEstimate());
 
     statusSystem.handleAppHeartbeat(
-        APPID1, 1000000000l, 1, 1, 1, new HashMap<>(), new HashMap<>(), dummy, getNewReqeustId());
+        APPID1,
+        1000000000l,
+        1,
+        1,
+        1,
+        new HashMap<>(),
+        new HashMap<>(),
+        dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
+        getNewReqeustId());
     statusSystem.handleAppHeartbeat(
-        appId2, 1, 1, 2, 2, new HashMap<>(), new HashMap<>(), dummy, getNewReqeustId());
+        appId2,
+        1,
+        1,
+        2,
+        2,
+        new HashMap<>(),
+        new HashMap<>(),
+        dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
+        getNewReqeustId());
 
     // Size between minEstimateSize -> maxEstimateSize
     statusSystem.handleUpdatePartitionSize();
     Assert.assertEquals(statusSystem.estimatedPartitionSize, 500000000);
 
     statusSystem.handleAppHeartbeat(
-        APPID1, 1000l, 1, 1, 1, new HashMap<>(), new HashMap<>(), dummy, getNewReqeustId());
+        APPID1,
+        1000l,
+        1,
+        1,
+        1,
+        new HashMap<>(),
+        new HashMap<>(),
+        dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
+        getNewReqeustId());
     statusSystem.handleAppHeartbeat(
-        appId2, 1000l, 1, 2, 2, new HashMap<>(), new HashMap<>(), dummy, getNewReqeustId());
+        appId2,
+        1000l,
+        1,
+        2,
+        2,
+        new HashMap<>(),
+        new HashMap<>(),
+        dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
+        getNewReqeustId());
 
     // Min size
     statusSystem.handleUpdatePartitionSize();
@@ -1710,6 +2315,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -1721,6 +2327,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -1732,6 +2339,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     WorkerInfo workerInfo1 =
@@ -1794,6 +2402,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -1805,6 +2414,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -1816,6 +2426,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     WorkerInfo workerInfo1 =
@@ -1961,6 +2572,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -1972,6 +2584,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -1983,6 +2596,7 @@ public class RatisMasterStatusSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     List<WorkerInfo> workers = new ArrayList<>();
@@ -2093,6 +2707,9 @@ public class RatisMasterStatusSystemSuiteJ {
         shuffleFallbackCounts,
         applicationFallbackCounts,
         dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
         getNewReqeustId());
     shuffleFallbackCounts.put(POLICY1, 1L);
     shuffleFallbackCounts.put(POLICY2, 2L);
@@ -2107,6 +2724,9 @@ public class RatisMasterStatusSystemSuiteJ {
         shuffleFallbackCounts,
         applicationFallbackCounts,
         dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
         getNewReqeustId());
 
     assertEquals(statusSystem.shuffleTotalCount.longValue(), 5);
@@ -2130,5 +2750,61 @@ public class RatisMasterStatusSystemSuiteJ {
 
     assertEquals(statusSystem.applicationInfos.get(appId).userIdentifier(), userIdentifier);
     assertEquals(statusSystem.applicationInfos.get(appId).extraInfo(), extraInfo);
+  }
+
+  @Test
+  public void testUnexpectedRaftServerClose() throws Exception {
+    HARaftServer nonLeader =
+        !RATISSERVER1.isLeader()
+            ? RATISSERVER1
+            : (!RATISSERVER2.isLeader() ? RATISSERVER2 : RATISSERVER3);
+    try {
+      AtomicBoolean handlerInvoked = new AtomicBoolean(false);
+      nonLeader.setUnexpectedCloseHandler(() -> handlerInvoked.set(true));
+
+      // Simulate the Ratis JvmPauseMonitor closing the local raft server.
+      nonLeader.getServer().close();
+      Assert.assertEquals(LifeCycle.State.CLOSED, nonLeader.getServerState());
+
+      long deadline = System.currentTimeMillis() + 30_000;
+      while (!handlerInvoked.get() && System.currentTimeMillis() < deadline) {
+        Thread.sleep(200L);
+      }
+      Assert.assertTrue(handlerInvoked.get());
+
+      nonLeader.updateServerRole();
+      Assert.assertFalse(nonLeader.getCachedLeaderPeerRpcEndpoint().isPresent());
+    } finally {
+      init();
+    }
+  }
+
+  @Test
+  public void testConcurrentStopNotTreatedAsUnexpectedClose() throws Exception {
+    HARaftServer nonLeader =
+        !RATISSERVER1.isLeader()
+            ? RATISSERVER1
+            : (!RATISSERVER2.isLeader() ? RATISSERVER2 : RATISSERVER3);
+    try {
+      AtomicBoolean handlerInvoked = new AtomicBoolean(false);
+      nonLeader.setUnexpectedCloseHandler(() -> handlerInvoked.set(true));
+
+      // Normal shutdown: sets stopped and closes the raft server.
+      nonLeader.stop();
+      Assert.assertEquals(LifeCycle.State.CLOSED, nonLeader.getServerState());
+
+      // Replay the interleaving described in the review: the checker passed the entry
+      // check while stopped was still false and read CLOSED; stop() then completed
+      // before the checker acted on the state. The checker must stay silent.
+      nonLeader.handleRaftServerState(LifeCycle.State.CLOSED);
+      Assert.assertFalse(
+          "A normal stop must not be treated as an unexpected close", handlerInvoked.get());
+
+      // The full check path must also stay silent after a normal stop.
+      nonLeader.checkRaftServerState();
+      Assert.assertFalse(handlerInvoked.get());
+    } finally {
+      init();
+    }
   }
 }

@@ -19,6 +19,7 @@ package org.apache.celeborn.common.metrics.source
 
 import java.util.{Map => JMap}
 import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, ScheduledExecutorService, TimeUnit}
+import java.util.concurrent.atomic.AtomicLong
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable
@@ -48,6 +49,49 @@ case class NamedHistogram(name: String, histogram: Histogram, labels: Map[String
 
 case class NamedTimer(name: String, timer: Timer, labels: Map[String, String]) extends MetricLabels
 
+case class TrackedGauge(
+    namedGauge: NamedGauge[Long],
+    sum: AtomicLong,
+    perAppValues: ConcurrentHashMap[String, java.lang.Long]) {
+
+  def updateAppValue(appId: String, newValue: java.lang.Long): Unit = {
+    val oldVal =
+      if (newValue != null) {
+        perAppValues.put(appId, newValue)
+      } else {
+        perAppValues.remove(appId)
+      }
+    val delta =
+      (if (newValue != null) newValue.longValue() else 0L) -
+        (if (oldVal != null) oldVal.longValue() else 0L)
+    if (delta != 0L) sum.addAndGet(delta)
+  }
+}
+
+case class TrackedCounter(
+    namedCounter: NamedCounter,
+    perAppValues: ConcurrentHashMap[String, java.lang.Long]) {
+
+  @volatile var idleSinceMs: Long = -1L
+
+  def updateAppValue(appId: String, value: Long): Unit = {
+    val prev = perAppValues.get(appId)
+    if (prev != null && value <= prev) {
+      return
+    }
+    perAppValues.put(appId, value)
+    idleSinceMs = -1L
+    val increment = if (prev == null) value else value - prev
+    if (increment > 0L) namedCounter.counter.inc(increment)
+  }
+
+  def removeApp(appId: String, nowMs: Long): Unit = {
+    if (perAppValues.remove(appId) != null && perAppValues.isEmpty) {
+      idleSinceMs = nowMs
+    }
+  }
+}
+
 abstract class AbstractSource(conf: CelebornConf, role: String)
   extends Source with Logging {
   override val metricRegistry = new MetricRegistry()
@@ -59,6 +103,8 @@ abstract class AbstractSource(conf: CelebornConf, role: String)
   val metricsCollectCriticalEnabled: Boolean = conf.metricsCollectCriticalEnabled
 
   val metricsCapacity: Int = conf.metricsCapacity
+
+  val metricsPrefix: String = conf.metricsPrefix
 
   val timerSupplier = new TimerSupplier(metricsSlidingWindowSize)
 
@@ -74,6 +120,8 @@ abstract class AbstractSource(conf: CelebornConf, role: String)
       Map("instance" -> s"${Utils.localHostName(conf)}:${conf.masterHttpPort}")
     case Role.WORKER =>
       Map("instance" -> s"${Utils.localHostName(conf)}:${conf.workerHttpPort}")
+    case Role.CLIENT =>
+      Map("instance" -> Utils.localHostName(conf))
     case _ => Map.empty
   }
   val staticLabels: Map[String, String] = labelsWithCustomizedLabels(Map.empty)
@@ -98,6 +146,12 @@ abstract class AbstractSource(conf: CelebornConf, role: String)
 
   protected val namedHistogram: ConcurrentHashMap[String, NamedHistogram] =
     JavaUtils.newConcurrentHashMap[String, NamedHistogram]()
+
+  protected val namedGaugesWithDetails: ConcurrentHashMap[String, TrackedGauge] =
+    JavaUtils.newConcurrentHashMap[String, TrackedGauge]()
+
+  protected val namedCountersWithDetails: ConcurrentHashMap[String, TrackedCounter] =
+    JavaUtils.newConcurrentHashMap[String, TrackedCounter]()
 
   def addTimerMetrics(namedTimer: NamedTimer): Unit = {
     val timerMetricsString = getTimerMetrics(namedTimer)
@@ -204,20 +258,106 @@ abstract class AbstractSource(conf: CelebornConf, role: String)
 
   def addHistogram(name: String, labels: Map[String, String]): Unit = {
     val metricNameWithLabel = metricNameWithCustomizedLabels(name, labels)
+    // Register in the Dropwizard registry under the bare name when no customized labels are
+    // given, so sinks built on metricRegistry (CsvSink/JmxSink) keep exposing existing
+    // histograms under their historical names. Labeled variants register under the
+    // label-aware key, giving each variant its own reservoir instead of a shared one.
+    val registryName = if (labels.isEmpty) name else metricNameWithLabel
     namedHistogram.putIfAbsent(
       metricNameWithLabel,
       NamedHistogram(
         name,
-        metricRegistry.histogram(name, histogramSupplier),
+        metricRegistry.histogram(registryName, histogramSupplier),
         labelsWithCustomizedLabels(labels)))
   }
 
+  protected def isAppRemoved(appId: String): Boolean = false
+
+  protected def addOrUpdateGaugeForApp(
+      name: String,
+      labels: Map[String, String],
+      appId: String,
+      value: Long): Unit = {
+    val key = metricNameWithCustomizedLabels(name, labels)
+    namedGaugesWithDetails.compute(
+      key,
+      new java.util.function.BiFunction[String, TrackedGauge, TrackedGauge] {
+        override def apply(k: String, existing: TrackedGauge): TrackedGauge = {
+          if (isAppRemoved(appId)) {
+            if (existing != null) {
+              existing.updateAppValue(appId, null)
+              if (existing.perAppValues.isEmpty) {
+                metricRegistry.remove(key)
+                return null
+              }
+            }
+            return existing
+          }
+          val tracked =
+            if (existing != null) {
+              existing
+            } else {
+              val sum = new AtomicLong()
+              val gauge = metricRegistry.gauge(
+                key,
+                new GaugeSupplier[Long](() => sum.get())).asInstanceOf[Gauge[Long]]
+              TrackedGauge(
+                NamedGauge(name, gauge, labelsWithCustomizedLabels(labels)),
+                sum,
+                JavaUtils.newConcurrentHashMap[String, java.lang.Long]())
+            }
+          tracked.updateAppValue(appId, value)
+          tracked
+        }
+      })
+
+    if (isAppRemoved(appId)) {
+      removeAppFromGauge(key, appId)
+    }
+  }
+
+  protected def addOrUpdateCounterForApp(
+      name: String,
+      labels: Map[String, String],
+      appId: String,
+      value: Long): Unit = {
+    val key = metricNameWithCustomizedLabels(name, labels)
+    namedCountersWithDetails.compute(
+      key,
+      new java.util.function.BiFunction[String, TrackedCounter, TrackedCounter] {
+        override def apply(k: String, existing: TrackedCounter): TrackedCounter = {
+          if (isAppRemoved(appId)) {
+            if (existing != null) {
+              existing.removeApp(appId, System.currentTimeMillis())
+            }
+            return existing
+          }
+          val tracked =
+            if (existing != null) {
+              existing
+            } else {
+              TrackedCounter(
+                NamedCounter(name, metricRegistry.counter(key), labelsWithCustomizedLabels(labels)),
+                JavaUtils.newConcurrentHashMap[String, java.lang.Long]())
+            }
+          tracked.updateAppValue(appId, value)
+          tracked
+        }
+      })
+
+    if (isAppRemoved(appId)) {
+      removeAppFromCounter(key, appId)
+    }
+  }
+
   def counters(): List[NamedCounter] = {
-    namedCounters.values().asScala.toList
+    namedCounters.values().asScala.toList ++
+      namedCountersWithDetails.values().asScala.toList.map(_.namedCounter)
   }
 
   def gauges(): List[NamedGauge[_]] = {
-    namedGauges.values().asScala.toList
+    namedGauges.values().asScala.toList ++
+      namedGaugesWithDetails.values().asScala.toList.map(_.namedGauge)
   }
 
   def meters(): List[NamedMeter] = {
@@ -245,7 +385,8 @@ abstract class AbstractSource(conf: CelebornConf, role: String)
   }
 
   def gaugeExists(name: String, labels: Map[String, String]): Boolean = {
-    namedGauges.containsKey(metricNameWithCustomizedLabels(name, labels))
+    val key = metricNameWithCustomizedLabels(name, labels)
+    namedGauges.containsKey(key) || namedGaugesWithDetails.containsKey(key)
   }
 
   def needSample(): Boolean = {
@@ -275,6 +416,82 @@ abstract class AbstractSource(conf: CelebornConf, role: String)
     val metricNameWithLabel = metricNameWithCustomizedLabels(name, labels)
     metricRegistry.remove(metricNameWithLabel)
     metricNameWithLabel
+  }
+
+  protected def removeAppFromMetrics(appId: String): Unit = {
+    namedGaugesWithDetails.keySet().asScala.toList.foreach(removeAppFromGauge(_, appId))
+    namedCountersWithDetails.keySet().asScala.toList.foreach(removeAppFromCounter(_, appId))
+  }
+
+  protected def removeAllAppCounters(): Unit = {
+    namedCountersWithDetails.keySet().asScala.toList.foreach { key =>
+      namedCountersWithDetails.computeIfPresent(
+        key,
+        new java.util.function.BiFunction[String, TrackedCounter, TrackedCounter] {
+          override def apply(k: String, tracked: TrackedCounter): TrackedCounter = {
+            metricRegistry.remove(key)
+            null
+          }
+        })
+    }
+  }
+
+  protected def removeIdleAppCounters(idleBeforeMs: Long): Unit = {
+    namedCountersWithDetails.keySet().asScala.toList.foreach { key =>
+      namedCountersWithDetails.computeIfPresent(
+        key,
+        new java.util.function.BiFunction[String, TrackedCounter, TrackedCounter] {
+          override def apply(k: String, tracked: TrackedCounter): TrackedCounter = {
+            if (tracked.perAppValues.isEmpty && tracked.idleSinceMs >= 0 &&
+              tracked.idleSinceMs < idleBeforeMs) {
+              metricRegistry.remove(key)
+              null
+            } else {
+              tracked
+            }
+          }
+        })
+    }
+  }
+
+  private def removeAppFromCounter(key: String, appId: String): Unit = {
+    namedCountersWithDetails.computeIfPresent(
+      key,
+      new java.util.function.BiFunction[String, TrackedCounter, TrackedCounter] {
+        override def apply(k: String, tracked: TrackedCounter): TrackedCounter = {
+          tracked.removeApp(appId, System.currentTimeMillis())
+          tracked
+        }
+      })
+  }
+
+  protected def removeAllAppGauges(): Unit = {
+    namedGaugesWithDetails.keySet().asScala.toList.foreach { key =>
+      namedGaugesWithDetails.computeIfPresent(
+        key,
+        new java.util.function.BiFunction[String, TrackedGauge, TrackedGauge] {
+          override def apply(k: String, tracked: TrackedGauge): TrackedGauge = {
+            metricRegistry.remove(key)
+            null
+          }
+        })
+    }
+  }
+
+  private def removeAppFromGauge(key: String, appId: String): Unit = {
+    namedGaugesWithDetails.computeIfPresent(
+      key,
+      new java.util.function.BiFunction[String, TrackedGauge, TrackedGauge] {
+        override def apply(k: String, tracked: TrackedGauge): TrackedGauge = {
+          tracked.updateAppValue(appId, null)
+          if (tracked.perAppValues.isEmpty) {
+            metricRegistry.remove(key)
+            null
+          } else {
+            tracked
+          }
+        }
+      })
   }
 
   override def sample[T](metricsName: String, key: String)(f: => T): T = {
@@ -638,7 +855,10 @@ abstract class AbstractSource(conf: CelebornConf, role: String)
       namedTimers.size() +
       namedMeters.size() +
       namedGauges.size() +
-      namedCounters.size()
+      namedGaugesWithDetails.size() +
+      namedCounters.size() +
+      namedHistogram.size() +
+      namedCountersWithDetails.size()
     sum
   }
 
@@ -691,6 +911,8 @@ abstract class AbstractSource(conf: CelebornConf, role: String)
     metricsCleaner.shutdown()
     namedCounters.clear()
     namedGauges.clear()
+    namedGaugesWithDetails.clear()
+    namedCountersWithDetails.clear()
     namedMeters.clear()
     namedTimers.clear()
     timerMetrics.clear()
@@ -701,7 +923,7 @@ abstract class AbstractSource(conf: CelebornConf, role: String)
   }
 
   protected def normalizeKey(key: String): String = {
-    s"metrics_${key.replaceAll("[^a-zA-Z0-9]", "_")}_"
+    s"${metricsPrefix}_${key.replaceAll("[^a-zA-Z0-9]", "_")}_"
   }
 
   def reportNanosAsMills(value: Double): Double = {

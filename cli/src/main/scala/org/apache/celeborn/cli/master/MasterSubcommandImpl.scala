@@ -22,7 +22,7 @@ import java.util
 import scala.collection.JavaConverters._
 
 import org.apache.commons.lang3.StringUtils
-import picocli.CommandLine.{Command, ParameterException}
+import picocli.CommandLine.{Command, ExecutionException, ParameterException}
 
 import org.apache.celeborn.cli.config.CliConfigManager
 import org.apache.celeborn.rest.v1.model._
@@ -35,11 +35,13 @@ class MasterSubcommandImpl extends MasterSubcommand {
     if (masterOptions.showClusterApps) log(runShowClusterApps)
     if (masterOptions.showClusterAppsInfo) log(runShowClusterAppsInfo)
     if (masterOptions.showClusterShuffles) log(runShowClusterShuffles)
-    if (masterOptions.excludeWorkers) log(runExcludeWorkers)
-    if (masterOptions.removeExcludedWorkers) log(runRemoveExcludedWorkers)
-    if (masterOptions.removeWorkersUnavailableInfo) log(runRemoveWorkersUnavailableInfo)
+    if (masterOptions.unregisterShuffles) logHandleResponse(runUnregisterShuffles)
+    if (masterOptions.excludeWorkers) logHandleResponse(runExcludeWorkers)
+    if (masterOptions.removeExcludedWorkers) logHandleResponse(runRemoveExcludedWorkers)
+    if (masterOptions.removeWorkersUnavailableInfo)
+      logHandleResponse(runRemoveWorkersUnavailableInfo)
     if (masterOptions.sendWorkerEvent != null && masterOptions.sendWorkerEvent.nonEmpty)
-      log(runSendWorkerEvent)
+      logHandleResponse(runSendWorkerEvent)
     if (masterOptions.showWorkerEventInfo) log(runShowWorkerEventInfo)
     if (masterOptions.showLostWorkers) log(runShowLostWorkers)
     if (masterOptions.showExcludedWorkers) log(runShowExcludedWorkers)
@@ -52,17 +54,26 @@ class MasterSubcommandImpl extends MasterSubcommand {
     if (masterOptions.showConf) log(runShowConf)
     if (masterOptions.showContainerInfo) log(runShowContainerInfo)
     if (masterOptions.showDynamicConf) log(runShowDynamicConf)
-    if (masterOptions.upsertDynamicConf) log(runUpsertDynamicConf)
-    if (masterOptions.deleteDynamicConf) log(runDeleteDynamicConf)
+    if (masterOptions.upsertDynamicConf) logHandleResponse(runUpsertDynamicConf)
+    if (masterOptions.deleteDynamicConf) logHandleResponse(runDeleteDynamicConf)
     if (masterOptions.showThreadDump) log(runShowThreadDump)
-    if (masterOptions.reviseLostShuffles) log(reviseLostShuffles)
-    if (masterOptions.deleteApps) log(deleteApps)
+    if (masterOptions.showLoggers) log(runShowLoggers)
+    if (masterOptions.setLogLevel) logHandleResponse(runSetLogLevel)
+    if (masterOptions.reviseLostShuffles) logHandleResponse(reviseLostShuffles)
+    if (masterOptions.deleteApps) logHandleResponse(deleteApps)
     if (!StringUtils.isBlank(masterOptions.updateInterruptionNotices))
-      log(updateInterruptionNotices)
+      logHandleResponse(updateInterruptionNotices)
     if (masterOptions.addClusterAlias != null && masterOptions.addClusterAlias.nonEmpty)
       runAddClusterAlias
     if (masterOptions.removeClusterAlias != null && masterOptions.removeClusterAlias.nonEmpty)
       runRemoveClusterAlias
+  }
+
+  private def logHandleResponse(response: HandleResponse): Unit = {
+    if (!response.getSuccess) {
+      throw new ExecutionException(spec.commandLine(), response.getMessage)
+    }
+    log(response)
   }
 
   private[master] def runShowMastersInfo: MasterInfoResponse =
@@ -76,6 +87,20 @@ class MasterSubcommandImpl extends MasterSubcommand {
 
   private[master] def runShowClusterShuffles: ShufflesResponse =
     shuffleApi.getShuffles(commonOptions.getAuthHeader)
+
+  private[master] def runUnregisterShuffles: HandleResponse = {
+    val (appId, shuffleIds) = getSingleAppShuffleIds
+    if (shuffleIds.asScala.exists(_ < 0)) {
+      throw new ParameterException(
+        spec.commandLine(),
+        "Shuffle ids must be nonnegative.")
+    }
+
+    val request = new UnregisterShufflesRequest()
+      .appId(appId)
+      .shuffleIds(shuffleIds)
+    shuffleApi.unregisterShuffles(request, commonOptions.getAuthHeader)
+  }
 
   private[master] def runExcludeWorkers: HandleResponse = {
     val workerIds = getWorkerIds
@@ -229,6 +254,13 @@ class MasterSubcommandImpl extends MasterSubcommand {
   private[master] def runShowThreadDump: ThreadStackResponse =
     defaultApi.getThreadDump(commonOptions.getAuthHeader)
 
+  private[master] def runShowLoggers: LoggerInfos =
+    loggerApi.getLogger(commonOptions.loggerName, null, commonOptions.getAuthHeader)
+
+  private[master] def runSetLogLevel: HandleResponse = {
+    setLogLevel(commonOptions, spec, loggerApi.setLogger)
+  }
+
   private[master] def runAddClusterAlias: Unit = {
     val aliasToAdd = masterOptions.addClusterAlias
     val hosts = commonOptions.hostList
@@ -251,24 +283,26 @@ class MasterSubcommandImpl extends MasterSubcommand {
   private[master] def runShowContainerInfo: ContainerInfo =
     defaultApi.getContainerInfo(commonOptions.getAuthHeader)
 
-  override private[master] def reviseLostShuffles: HandleResponse = {
-    if (StringUtils.isAnyBlank(commonOptions.apps, reviseLostShuffleOptions.shuffleIds)) {
+  private def getSingleAppShuffleIds: (String, util.List[Integer]) = {
+    val appId = commonOptions.apps
+    val shuffleIds = Option(shuffleOptions).map(_.shuffleIds).orNull
+    if (StringUtils.isBlank(appId) || shuffleIds == null || shuffleIds.isEmpty) {
       throw new ParameterException(
         spec.commandLine(),
-        "Application id and Shuffle ids must be provided for this command.")
+        "Application id and shuffle ids must be provided for this command.")
     }
-
-    val app = commonOptions.apps
-    if (app.contains(",")) {
+    if (appId.contains(",")) {
       throw new ParameterException(
         spec.commandLine(),
         "Only one application id can be provided for this command.")
     }
+    (appId, shuffleIds)
+  }
 
-    val shuffleIds = util.Arrays.asList[Integer](
-      reviseLostShuffleOptions.shuffleIds.split(",").map(Integer.valueOf): _*)
+  override private[master] def reviseLostShuffles: HandleResponse = {
+    val (appId, shuffleIds) = getSingleAppShuffleIds
     val request =
-      new ReviseLostShufflesRequest().appId(app).shuffleIds(shuffleIds)
+      new ReviseLostShufflesRequest().appId(appId).shuffleIds(shuffleIds)
     applicationApi.reviseLostShuffles(request, commonOptions.getAuthHeader)
   }
 

@@ -548,6 +548,18 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
       CelebornConf.networkIoMode())
   }
 
+  def clientBootstrapClasses(module: String): java.util.List[String] = {
+    val entry = TRANSPORT_CLIENT_BOOTSTRAP_CLASSES
+    entry.valueConverter(
+      get(entry.key.replace("<module>", module), entry.defaultValueString)).asJava
+  }
+
+  def serverBootstrapClasses(module: String): java.util.List[String] = {
+    val entry = TRANSPORT_SERVER_BOOTSTRAP_CLASSES
+    entry.valueConverter(
+      get(entry.key.replace("<module>", module), entry.defaultValueString)).asJava
+  }
+
   def networkIoPreferDirectBufs(module: String): Boolean = {
     getTransportConfBoolean(module, NETWORK_IO_PREFER_DIRECT_BUFS)
   }
@@ -656,6 +668,10 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   // //////////////////////////////////////////////////////
   //                      Master                         //
   // //////////////////////////////////////////////////////
+  def masterSlotAssignPolicyName: String = get(MASTER_SLOT_ASSIGN_POLICY)
+
+  /** Returns the configured built-in policy. Use `masterSlotAssignPolicyName` for SPI providers. */
+  @deprecated("Use masterSlotAssignPolicyName for SPI provider selection", "1.0.0")
   def masterSlotAssignPolicy: SlotsAssignPolicy =
     SlotsAssignPolicy.valueOf(get(MASTER_SLOT_ASSIGN_POLICY))
 
@@ -684,6 +700,7 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   def masterSlotAssignExtraSlots: Int = get(MASTER_SLOT_ASSIGN_EXTRA_SLOTS)
   def masterSlotAssignMaxWorkers: Int = get(MASTER_SLOT_ASSIGN_MAX_WORKERS)
   def masterSlotAssignMinWorkers: Int = get(MASTER_SLOT_ASSIGN_MIN_WORKERS)
+  def masterSplitSlotAssignMaxWorkers: Int = get(MASTER_SPLIT_SLOT_ASSIGN_MAX_WORKERS)
   def initialEstimatedPartitionSize: Long = get(ESTIMATED_PARTITION_SIZE_INITIAL_SIZE)
   def estimatedPartitionSizeUpdaterInitialDelay: Long =
     get(ESTIMATED_PARTITION_SIZE_UPDATE_INITIAL_DELAY)
@@ -797,6 +814,7 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   def haMasterRatisLogInstallSnapshotEnabled: Boolean =
     get(HA_MASTER_RATIS_LOG_INSTALL_SNAPSHOT_ENABLED)
   def haMasterRatisRpcRequestTimeout: Long = get(HA_MASTER_RATIS_RPC_REQUEST_TIMEOUT)
+  def haMasterRatisCloseThreshold: Long = get(HA_MASTER_RATIS_CLOSE_THRESHOLD)
   def haMasterRatisRetryCacheExpiryTime: Long = get(HA_MASTER_RATIS_SERVER_RETRY_CACHE_EXPIRY_TIME)
   def haMasterRatisRpcTimeoutMin: Long = get(HA_MASTER_RATIS_RPC_TIMEOUT_MIN)
   def haMasterRatisRpcTimeoutMax: Long = get(HA_MASTER_RATIS_RPC_TIMEOUT_MAX)
@@ -810,11 +828,14 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
     get(HA_MASTER_RATIS_NOTIFICATION_NO_LEADER_TIMEOUT)
   def haMasterRatisRpcSlownessTimeout: Long = get(HA_MASTER_RATIS_RPC_SLOWNESS_TIMEOUT)
   def haMasterRatisRoleCheckInterval: Long = get(HA_MASTER_RATIS_ROLE_CHECK_INTERVAL)
+  def haMasterRatisUnexpectedCloseAction: String = get(HA_MASTER_RATIS_UNEXPECTED_CLOSE_ACTION)
   def haMasterRatisSnapshotAutoTriggerEnabled: Boolean =
     get(HA_MASTER_RATIS_SNAPSHOT_AUTO_TRIGGER_ENABLED)
   def haMasterRatisSnapshotAutoTriggerThreshold: Long =
     get(HA_MASTER_RATIS_SNAPSHOT_AUTO_TRIGGER_THRESHOLD)
   def haMasterRatisSnapshotRetentionFileNum: Int = get(HA_MASTER_RATIS_SNAPSHOT_RETENTION_FILE_NUM)
+  def masterHaHeartbeatBatchEnabled: Boolean = get(MASTER_HA_HEARTBEAT_BATCH_ENABLED)
+  def masterHaHeartbeatBatchIntervalMs: Long = get(MASTER_HA_HEARTBEAT_BATCH_INTERVAL)
 
   def masterPersistWorkerNetworkLocation: Boolean = get(MASTER_PERSIST_WORKER_NETWORK_LOCATION)
   def haRatisCustomConfigs: JMap[String, String] = {
@@ -910,12 +931,22 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   // //////////////////////////////////////////////////////
   def metricsConf: Option[String] = get(METRICS_CONF)
   def metricsSystemEnable: Boolean = get(METRICS_ENABLED)
+  def clientMetricsEnabled: Boolean = get(CLIENT_METRICS_ENABLED)
+  def masterClientMetricsEnabled: Boolean = get(MASTER_CLIENT_METRICS_ENABLED)
+  def masterClientMetricsRemovedAppRetentionMs: Long =
+    get(MASTER_CLIENT_METRICS_REMOVED_APP_RETENTION)
+  def masterClientMetricsSeriesCardinalityWarnThreshold: Int =
+    get(MASTER_CLIENT_METRICS_SERIES_CARDINALITY_WARN_THRESHOLD)
   def metricsSampleRate: Double = get(METRICS_SAMPLE_RATE)
+  def metricsPrefix: String = get(METRICS_PREFIX)
   def metricsSlidingWindowSize: Int = get(METRICS_SLIDING_WINDOW_SIZE)
   def metricsCollectCriticalEnabled: Boolean = get(METRICS_COLLECT_CRITICAL_ENABLED)
   def metricsCapacity: Int = get(METRICS_CAPACITY)
   def metricsExtraLabels: Map[String, String] =
     get(METRICS_EXTRA_LABELS).map(Utils.parseKeyValuePair).toMap
+  def clientMetricsAppLabels: Map[String, String] =
+    get(CLIENT_METRICS_APP_LABELS).map(Utils.parseKeyValuePair).toMap
+  def clientMetricsFinalHeartbeatTimeoutMs: Long = get(CLIENT_METRICS_FINAL_HEARTBEAT_TIMEOUT)
   def metricsWorkerAppTopResourceConsumptionCount: Int =
     get(METRICS_WORKER_APP_TOP_RESOURCE_CONSUMPTION_COUNT)
   def metricsWorkerAppTopResourceConsumptionBytesWrittenThreshold: Long =
@@ -926,6 +957,10 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   def metricsWorkerAppLevelEnabled: Boolean = get(METRICS_WORKER_APP_LEVEL_ENABLED)
   def metricsLoggerSinkScrapeInterval: Long = get(METRICS_LOGGERSINK_SCRAPE_INTERVAL)
   def metricsLoggerSinkScrapeOutputEnabled: Boolean = get(METRICS_LOGGERSINK_SCRAPE_OUTPUT_ENABLED)
+  def scaleMetricsEnabled: Boolean = get(SCALE_METRICS_ENABLED)
+  def scaleMetricCollectorClassName: String = get(SCALE_METRIC_COLLECTOR_CLASS_NAME)
+  def scaleMetricInterval: Long = get(SCALE_METRIC_INTERVAL)
+  def scaleMetricMemoryWindowSize: Int = get(SCALE_METRIC_MEMORY_WINDOW_SIZE)
 
   // //////////////////////////////////////////////////////
   //                      Quota                         //
@@ -957,7 +992,8 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   def clientCommitFilesIgnoreExcludedWorkers: Boolean = get(CLIENT_COMMIT_IGNORE_EXCLUDED_WORKERS)
   def clientShuffleDynamicResourceEnabled: Boolean =
     get(CLIENT_SHUFFLE_DYNAMIC_RESOURCE_ENABLED)
-  def clientShuffleDynamicResourceFactor: Double = get(CLIENT_SHUFFLE_DYNAMIC_RESOURCE_FACTOR)
+  def clientShuffleDynamicResourceUpdateTime: Long =
+    get(CLIENT_SHUFFLE_DYNAMIC_RESOURCE_UPDATE_TIME)
   def appHeartbeatTimeoutMs: Long = get(APPLICATION_HEARTBEAT_TIMEOUT)
   def dfsExpireDirsTimeoutMS: Long = get(DFS_EXPIRE_DIRS_TIMEOUT)
   def appHeartbeatIntervalMs: Long = get(APPLICATION_HEARTBEAT_INTERVAL)
@@ -1088,6 +1124,9 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   def clientPushSortRandomizePartitionIdEnabled: Boolean =
     get(CLIENT_PUSH_SORT_RANDOMIZE_PARTITION_ENABLED)
   def clientPushRetryThreads: Int = get(CLIENT_PUSH_RETRY_THREADS)
+  def clientPushRetryBackoffInitial: Long = get(CLIENT_PUSH_RETRY_BACKOFF_INITIAL)
+  def clientPushRetryBackoffMax: Long = get(CLIENT_PUSH_RETRY_BACKOFF_MAX)
+  def clientPushRetryBackoffJitter: Double = get(CLIENT_PUSH_RETRY_BACKOFF_JITTER)
   def clientPushStageEndTimeout: Long = get(CLIENT_PUSH_STAGE_END_TIMEOUT)
   def clientPushUnsafeRowFastWrite: Boolean = get(CLIENT_PUSH_UNSAFEROW_FASTWRITE_ENABLED)
   def clientRpcCacheExpireTime: Long = get(CLIENT_RPC_CACHE_EXPIRE_TIME)
@@ -1457,6 +1496,8 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
     get(WORKER_MEMORY_FILE_STORAGE_EVICT_AGGRESSIVE_MODE_ENABLED)
   def workerMemoryFileStorageEvictRatio: Double =
     get(WORKER_MEMORY_FILE_STORAGE_EVICT_RATIO)
+  def workerMemoryFileStorageReplicaEnabled: Boolean =
+    get(WORKER_MEMORY_FILE_STORAGE_REPLICA_ENABLED)
   def workerPushDataMergeBufferEnabled: Boolean = get(WORKER_PUSH_DATA_MERGE_BUFFER_ENABLED)
   def workerDirectMemoryRatioToMergeBuffer: Double = get(WORKER_DIRECT_MEMORY_RATIO_TO_MERGE_BUFFER)
 
@@ -1491,6 +1532,10 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   // //////////////////////////////////////////////////////
   def columnarShuffleEnabled: Boolean = get(COLUMNAR_SHUFFLE_ENABLED)
   def columnarShuffleBatchSize: Int = get(COLUMNAR_SHUFFLE_BATCH_SIZE)
+  def columnarShuffleBatchSizeInBytesEnabled: Boolean =
+    get(COLUMNAR_SHUFFLE_BATCH_SIZE_IN_BYTES_ENABLED)
+  def columnarShuffleBatchSizeInBytesThreshold: Long =
+    get(COLUMNAR_SHUFFLE_BATCH_SIZE_IN_BYTES_THRESHOLD)
   def columnarShuffleOffHeapEnabled: Boolean = get(COLUMNAR_SHUFFLE_OFF_HEAP_ENABLED)
   def columnarShuffleDictionaryEnabled: Boolean = get(COLUMNAR_SHUFFLE_DICTIONARY_ENCODING_ENABLED)
   def columnarShuffleDictionaryMaxFactor: Double =
@@ -1509,6 +1554,7 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   def testPushPrimaryDataTimeout: Boolean = get(TEST_CLIENT_PUSH_PRIMARY_DATA_TIMEOUT)
   def testPushReplicaDataTimeout: Boolean = get(TEST_WORKER_PUSH_REPLICA_DATA_TIMEOUT)
   def testRetryRevive: Boolean = get(TEST_CLIENT_RETRY_REVIVE)
+  def testAppHeartbeatEnabled: Boolean = get(TEST_CLIENT_APPLICATION_HEARTBEAT_ENABLED)
   def testAlternative: String = get(TEST_ALTERNATIVE.key, "celeborn")
   def testProcessEndpointVerifierSeparate: Boolean = get(TEST_RPC_ENDPOINT_VERIFIER_SEPARATE)
   def clientFlinkMemoryPerResultPartition: Long = get(CLIENT_MEMORY_PER_RESULT_PARTITION)
@@ -1563,6 +1609,14 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
    */
   def sslEnabled(module: String): Boolean = {
     getSslConfig(SSL_ENABLED, module)
+  }
+
+  /**
+   * Whether SSL is explicitly enabled for the module itself, ignoring the global
+   * `celeborn.ssl.enabled` default and parent module fallbacks.
+   */
+  def sslEnabledExplicitly(module: String): Boolean = {
+    getOption(SSL_ENABLED.key.replace("<module>", module)).exists(SSL_ENABLED.valueConverter)
   }
 
   /**
@@ -2646,7 +2700,7 @@ object CelebornConf extends Logging {
       .version("0.6.0")
       .doc("A comma-separated list of master http auth supported schemes." +
         "<ul>" +
-        " <li>SPNEGO: Kerberos/GSSAPI authentication.</li>" +
+        " <li>NEGOTIATE: Kerberos/GSSAPI authentication.</li>" +
         " <li>BASIC: User-defined password authentication, the concreted implementation is" +
         " configurable via `celeborn.master.http.auth.basic.provider`.</li>" +
         " <li>BEARER: User-defined bearer token authentication, the concreted implementation is" +
@@ -2963,6 +3017,31 @@ object CelebornConf extends Logging {
       .timeConf(TimeUnit.SECONDS)
       .createWithDefaultString("3s")
 
+  val HA_MASTER_RATIS_CLOSE_THRESHOLD: ConfigEntry[Long] =
+    buildConf("celeborn.master.ha.ratis.raft.server.close.threshold")
+      .categories("ha")
+      .version("1.0.0")
+      .doc("Threshold for the Ratis JvmPauseMonitor to close the local raft server after " +
+        "a JVM/host pause, e.g. long GC, VM live migration or jmap -F. Maps to Ratis " +
+        "raft.server.close.threshold. Once exceeded, the master leaves the raft group " +
+        "until the process is restarted. Takes precedence over the " +
+        "celeborn.ratis.raft.server.close.threshold passthrough when both are set.")
+      .timeConf(TimeUnit.SECONDS)
+      .createWithDefaultString("60s")
+
+  val HA_MASTER_RATIS_UNEXPECTED_CLOSE_ACTION: ConfigEntry[String] =
+    buildConf("celeborn.master.ha.ratis.unexpected.close.action")
+      .categories("ha")
+      .version("1.0.0")
+      .doc("Action when the local raft server is closed unexpectedly, i.e. not via the " +
+        "master stop flow, e.g. closed by the Ratis JvmPauseMonitor after a JVM pause " +
+        "longer than raft.server.close.threshold. 'exit' logs a fatal message and exits " +
+        "the master process so that supervisors (systemd/K8s) can restart it and the " +
+        "node rejoins the raft group; 'none' only logs.")
+      .stringConf
+      .checkValues(Set("exit", "none"))
+      .createWithDefault("exit")
+
   val HA_MASTER_RATIS_SERVER_RETRY_CACHE_EXPIRY_TIME: ConfigEntry[Long] =
     buildConf("celeborn.master.ha.ratis.raft.server.retrycache.expirytime")
       .withAlternative("celeborn.ha.master.ratis.raft.server.retrycache.expirytime")
@@ -3086,6 +3165,30 @@ object CelebornConf extends Logging {
       .intConf
       .createWithDefault(3)
 
+  val MASTER_HA_HEARTBEAT_BATCH_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.master.ha.heartbeat.batch.enabled")
+      .categories("ha")
+      .version("1.0.0")
+      .doc(
+        "Whether to aggregate worker/app heartbeats on the raft leader and flush them " +
+          "periodically as a single BatchHeartbeat raft log entry, reducing raft log entries, " +
+          "fsyncs and state machine applies by roughly the number of heartbeats per flush window.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val MASTER_HA_HEARTBEAT_BATCH_INTERVAL: ConfigEntry[Long] =
+    buildConf("celeborn.master.ha.heartbeat.batch.interval")
+      .categories("ha")
+      .version("1.0.0")
+      .doc(
+        "The interval at which aggregated heartbeats are flushed as a single raft log entry. " +
+          "Heartbeat replies do not wait for raft replication when batching is enabled, so a " +
+          "larger interval only means the leader may lose at most one interval of heartbeat " +
+          "metadata on failover, which is negligible compared to the worker/app heartbeat " +
+          "timeouts (120s/300s by default).")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .createWithDefaultString("1s")
+
   val MASTER_PERSIST_WORKER_NETWORK_LOCATION: ConfigEntry[Boolean] =
     buildConf("celeborn.master.persist.workerNetworkLocation")
       .categories("master")
@@ -3098,13 +3201,12 @@ object CelebornConf extends Logging {
       .withAlternative("celeborn.slots.assign.policy")
       .categories("master")
       .version("0.3.0")
-      .doc("Policy for master to assign slots, Celeborn supports two types of policy: roundrobin and loadaware. " +
+      .doc("Policy for master to assign slots. Built-in policies are roundrobin and loadaware. " +
+        "Additional policies can be registered through the SlotsAssignStrategyProvider SPI. " +
         "Loadaware policy will be ignored when `HDFS` is enabled in `celeborn.storage.availableTypes`")
+      .dynamic
       .stringConf
       .transform(_.toUpperCase(Locale.ROOT))
-      .checkValues(Set(
-        SlotsAssignPolicy.ROUNDROBIN.name,
-        SlotsAssignPolicy.LOADAWARE.name))
       .createWithDefault(SlotsAssignPolicy.ROUNDROBIN.name)
 
   val MASTER_SLOT_ASSIGN_INTERRUPTION_AWARE: ConfigEntry[Boolean] =
@@ -3132,8 +3234,10 @@ object CelebornConf extends Logging {
       .categories("master")
       .doc("This configuration is a guidance for load-aware slot allocation algorithm. " +
         "This value is control how many disk groups will be created.")
+      .dynamic
       .version("0.3.0")
       .intConf
+      .checkValue(_ > 0, "Value must be positive")
       .createWithDefault(5)
 
   val MASTER_SLOT_ASSIGN_LOADAWARE_DISKGROUP_GRADIENT: ConfigEntry[Double] =
@@ -3142,8 +3246,12 @@ object CelebornConf extends Logging {
       .categories("master")
       .doc("This value means how many more workload will be placed into a faster disk group " +
         "than a slower group.")
+      .dynamic
       .version("0.3.0")
       .doubleConf
+      .checkValue(
+        value => java.lang.Double.isFinite(value) && value >= 0.0,
+        "Value must be finite and non-negative")
       .createWithDefault(0.1)
 
   val MASTER_SLOT_ASSIGN_LOADAWARE_FLUSHTIME_WEIGHT: ConfigEntry[Double] =
@@ -3152,8 +3260,12 @@ object CelebornConf extends Logging {
       .categories("master")
       .doc(
         "Weight of average flush time when calculating ordering in load-aware assignment strategy")
+      .dynamic
       .version("0.3.0")
       .doubleConf
+      .checkValue(
+        value => java.lang.Double.isFinite(value) && value >= 0.0,
+        "Value must be finite and non-negative")
       .createWithDefault(0)
 
   val MASTER_SLOT_ASSIGN_LOADAWARE_FETCHTIME_WEIGHT: ConfigEntry[Double] =
@@ -3162,8 +3274,12 @@ object CelebornConf extends Logging {
       .categories("master")
       .doc(
         "Weight of average fetch time when calculating ordering in load-aware assignment strategy")
+      .dynamic
       .version("0.3.0")
       .doubleConf
+      .checkValue(
+        value => java.lang.Double.isFinite(value) && value >= 0.0,
+        "Value must be finite and non-negative")
       .createWithDefault(1)
 
   val MASTER_SLOT_ASSIGN_LOADAWARE_ACTIVE_SLOTS_WEIGHT: ConfigEntry[Double] =
@@ -3171,8 +3287,12 @@ object CelebornConf extends Logging {
       .categories("master")
       .doc(
         "Weight of active slots when calculating ordering in load-aware assignment strategy")
+      .dynamic
       .version("0.7.0")
       .doubleConf
+      .checkValue(
+        value => java.lang.Double.isFinite(value) && value >= 0.0,
+        "Value must be finite and non-negative")
       .createWithDefault(0)
 
   val MASTER_SLOT_ASSIGN_EXTRA_SLOTS: ConfigEntry[Int] =
@@ -3200,6 +3320,18 @@ object CelebornConf extends Logging {
       .doc("Min workers that slots of one shuffle should be allocated on. Provided enough workers are available.")
       .intConf
       .createWithDefault(100)
+
+  val MASTER_SPLIT_SLOT_ASSIGN_MAX_WORKERS: ConfigEntry[Int] =
+    buildConf("celeborn.master.splitSlot.assign.maxWorkers")
+      .categories("master")
+      .version("1.0.0")
+      .doc("Maximum workers returned by each dynamic candidate refresh. The request limit is the " +
+        "smaller positive value of this setting and `celeborn.client.slot.assign.maxWorkers`. " +
+        "For replicated shuffle, an effective limit of one is raised to two. Workers already " +
+        "present in a shuffle snapshot are not counted against this limit.")
+      .intConf
+      .checkValue(_ > 0, "Must be positive.")
+      .createWithDefault(500)
 
   val ESTIMATED_PARTITION_SIZE_INITIAL_SIZE: ConfigEntry[Long] =
     buildConf("celeborn.master.estimatedPartitionSize.initialSize")
@@ -3586,7 +3718,7 @@ object CelebornConf extends Logging {
       .version("0.6.0")
       .doc("A comma-separated list of worker http auth supported schemes." +
         "<ul>" +
-        " <li>SPNEGO: Kerberos/GSSAPI authentication.</li>" +
+        " <li>NEGOTIATE: Kerberos/GSSAPI authentication.</li>" +
         " <li>BASIC: User-defined password authentication, the concreted implementation is" +
         " configurable via `celeborn.worker.http.auth.basic.provider`.</li>" +
         " <li>BEARER: User-defined bearer token authentication, the concreted implementation is" +
@@ -4363,6 +4495,20 @@ object CelebornConf extends Logging {
       .doubleConf
       .createWithDefault(0.5)
 
+  val WORKER_MEMORY_FILE_STORAGE_REPLICA_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.worker.memoryFileStorage.replica.enabled")
+      .categories("worker")
+      .doc("Whether replica partitions can be stored in memory file storage. Enabled by default " +
+        "to preserve existing behavior. When disabled, replica partitions skip MEMORY and " +
+        "fall through to the next eligible storage type in " +
+        "`celeborn.worker.storage.storagePolicy.createFilePolicy`, leaving memory for " +
+        "primary partitions. This also applies when " +
+        "`celeborn.worker.storage.storagePolicy.evictPolicy` targets MEMORY for replicas. " +
+        "Primary partitions are unaffected.")
+      .version("1.0.0")
+      .booleanConf
+      .createWithDefault(true)
+
   val WORKER_PUSH_DATA_MERGE_BUFFER_ENABLED: ConfigEntry[Boolean] =
     buildConf("celeborn.worker.pushdata.mergeBuffer.enabled")
       .categories("worker")
@@ -5132,6 +5278,39 @@ object CelebornConf extends Logging {
       .intConf
       .createWithDefault(8)
 
+  val CLIENT_PUSH_RETRY_BACKOFF_MAX: ConfigEntry[Long] =
+    buildConf("celeborn.client.push.retry.backoff.max")
+      .categories("client")
+      .doc("Upper bound of the push data retry delay, including jitter.")
+      .version("0.7.1")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .checkValue(_ > 0, "Value must be positive!")
+      .createWithDefaultString("10s")
+
+  val CLIENT_PUSH_RETRY_BACKOFF_INITIAL: ConfigEntry[Long] =
+    buildConf("celeborn.client.push.retry.backoff.initial")
+      .categories("client")
+      .doc("Initial delay before re-sending a push data request that was rejected with " +
+        s"HARD_SPLIT or failed. The delay grows exponentially up to " +
+        s"`${CLIENT_PUSH_RETRY_BACKOFF_MAX.key}` so that map tasks blocked on the same " +
+        "partition do not retry in lockstep. Set to 0 to disable backoff.")
+      .version("0.7.1")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .checkValue(_ >= 0, "Value must be zero or positive!")
+      .createWithDefaultString("500ms")
+
+  val CLIENT_PUSH_RETRY_BACKOFF_JITTER: ConfigEntry[Double] =
+    buildConf("celeborn.client.push.retry.backoff.jitter")
+      .categories("client")
+      .doc("Fraction of the push data retry delay applied as random jitter. A value of 0.5 " +
+        "spreads retries uniformly over [0.5, 1.5] times the computed delay, capped at " +
+        s"`${CLIENT_PUSH_RETRY_BACKOFF_MAX.key}`. For example, once the computed delay reaches " +
+        "the default maximum of 10s, retries are spread over [5s, 10s].")
+      .version("0.7.1")
+      .doubleConf
+      .checkValue(v => v >= 0.0 && v <= 1.0, "Value must be in [0.0, 1.0]!")
+      .createWithDefault(0.5)
+
   val CLIENT_PUSH_TAKE_TASK_WAIT_INTERVAL: ConfigEntry[Long] =
     buildConf("celeborn.client.push.takeTaskWaitInterval")
       .categories("client")
@@ -5175,6 +5354,17 @@ object CelebornConf extends Logging {
       .version("0.3.0")
       .booleanConf
       .createWithDefault(false)
+
+  val TEST_CLIENT_APPLICATION_HEARTBEAT_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.test.client.application.heartbeat.enabled")
+      .internal
+      .categories("test", "client")
+      .doc("Whether LifecycleManager schedules the application heartbeat to master. Only for " +
+        "tests without a master, whose assertions on shuffle metrics would otherwise race with " +
+        "the heartbeat resetting them.")
+      .version("1.0.0")
+      .booleanConf
+      .createWithDefault(true)
 
   val CLIENT_FETCH_TIMEOUT: ConfigEntry[Long] =
     buildConf("celeborn.client.fetch.timeout")
@@ -5258,7 +5448,7 @@ object CelebornConf extends Logging {
       .version("0.6.0")
       .doc("whether to clean those disk space occupied by shuffles which cannot be fetched")
       .booleanConf
-      .createWithDefault(false)
+      .createWithDefault(true)
 
   val CLIENT_FETCH_CLEAN_FAILED_SHUFFLE_INTERVAL: ConfigEntry[Long] =
     buildConf("celeborn.client.spark.fetch.cleanFailedShuffleInterval")
@@ -5582,21 +5772,24 @@ object CelebornConf extends Logging {
     buildConf("celeborn.client.shuffle.dynamicResourceEnabled")
       .categories("client")
       .version("0.6.0")
-      .doc("When enabled, the ChangePartitionManager will obtain candidate workers from the availableWorkers pool " +
-        "during heartbeats when worker resource change.")
+      .doc("When enabled, ChangePartitionManager refreshes endpoint-ready worker candidates from " +
+        "the Master on demand while handling change-partition requests, and combines them with " +
+        "workers already present in the shuffle snapshot.")
       .booleanConf
       .createWithDefault(false)
 
-  val CLIENT_SHUFFLE_DYNAMIC_RESOURCE_FACTOR: ConfigEntry[Double] =
-    buildConf("celeborn.client.shuffle.dynamicResourceFactor")
+  val CLIENT_SHUFFLE_DYNAMIC_RESOURCE_UPDATE_TIME: ConfigEntry[Long] =
+    buildConf("celeborn.client.shuffle.dynamicResource.updateTime")
       .categories("client")
-      .version("0.6.0")
-      .doc("The ChangePartitionManager will check whether (unavailable workers / shuffle allocated workers) " +
-        "is more than the factor before obtaining candidate workers from the requestSlots RPC response " +
-        s"when `${CLIENT_SHUFFLE_DYNAMIC_RESOURCE_ENABLED.key}` set true")
-      .doubleConf
-      .checkValue(v => v >= 0.0 && v <= 1.0, "Should be in [0.0, 1.0].")
-      .createWithDefault(0.5)
+      .version("1.0.0")
+      .doc(
+        "Minimum interval after a worker-candidate refresh attempt completes before " +
+          s"ChangePartitionManager may try again when `${CLIENT_SHUFFLE_DYNAMIC_RESOURCE_ENABLED.key}` " +
+          "is true. Set to 0 to allow each change-partition handling cycle to refresh when no " +
+          "refresh is already in progress.")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .checkValue(_ >= 0, "Must be non-negative.")
+      .createWithDefaultString("30s")
 
   val CLIENT_PUSH_STAGE_END_TIMEOUT: ConfigEntry[Long] =
     buildConf("celeborn.client.push.stageEnd.timeout")
@@ -5957,6 +6150,18 @@ object CelebornConf extends Logging {
       .stringConf
       .createOptional
 
+  val METRICS_PREFIX: ConfigEntry[String] =
+    buildConf("celeborn.metrics.prefix")
+      .categories("metrics")
+      .doc("Prefix metrics with this value. It must be a valid Prometheus metric name, " +
+        "matching the regex `[a-zA-Z_][a-zA-Z0-9_]*`.")
+      .version("1.0.0")
+      .stringConf
+      .checkValue(
+        p => p.matches("[a-zA-Z_][a-zA-Z0-9_]*"),
+        "metrics prefix must match the regex [a-zA-Z_][a-zA-Z0-9_]*")
+      .createWithDefault("metrics")
+
   val METRICS_ENABLED: ConfigEntry[Boolean] =
     buildConf("celeborn.metrics.enabled")
       .categories("metrics")
@@ -5964,6 +6169,47 @@ object CelebornConf extends Logging {
       .version("0.2.0")
       .booleanConf
       .createWithDefault(true)
+
+  val CLIENT_METRICS_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.client.metrics.enabled")
+      .categories("client", "metrics")
+      .doc("When true, the LifecycleManager collects client-side metrics. " +
+        "Requires `celeborn.metrics.enabled` to also be true. Note that client metrics are only " +
+        "emitted in application heartbeats when `celeborn.client.metrics.appLabels` is set.")
+      .version("0.7.0")
+      .booleanConf
+      .createWithDefault(false)
+
+  val MASTER_CLIENT_METRICS_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.metrics.master.clientMetrics.enabled")
+      .categories("master", "metrics")
+      .doc("When true, the master exposes client-side metrics forwarded in application " +
+        "heartbeats on its Prometheus endpoint.")
+      .version("0.7.0")
+      .booleanConf
+      .createWithDefault(false)
+
+  val MASTER_CLIENT_METRICS_REMOVED_APP_RETENTION: ConfigEntry[Long] =
+    buildConf("celeborn.metrics.master.clientMetrics.removedApp.retention")
+      .categories("master", "metrics")
+      .doc("How long to retain removed application IDs in the client metrics source to " +
+        "reject late heartbeats after an application is lost. Entries older than this are " +
+        "periodically evicted.")
+      .version("0.7.0")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .createWithDefaultString("120s")
+
+  val MASTER_CLIENT_METRICS_SERIES_CARDINALITY_WARN_THRESHOLD: ConfigEntry[Int] =
+    buildConf("celeborn.metrics.master.clientMetrics.seriesCardinality.warnThreshold")
+      .categories("master", "metrics")
+      .doc("Client metric series are keyed only by their (low-cardinality) label set and are " +
+        "only reclaimed when an application is lost, so a high-cardinality " +
+        "`celeborn.client.metrics.appLabels` configuration can grow the number of distinct " +
+        "series without bound. If the number of tracked series exceeds this threshold, the " +
+        "master logs a one-time warning.")
+      .version("0.7.0")
+      .intConf
+      .createWithDefault(1000)
 
   val METRICS_SAMPLE_RATE: ConfigEntry[Double] =
     buildConf("celeborn.metrics.sample.rate")
@@ -6011,11 +6257,35 @@ object CelebornConf extends Logging {
         "Allowed pattern is: `<label1_key>=<label1_value>[,<label2_key>=<label2_value>]*`")
       .createWithDefault(Seq.empty)
 
+  val CLIENT_METRICS_APP_LABELS: ConfigEntry[Seq[String]] =
+    buildConf("celeborn.client.metrics.appLabels")
+      .categories("client", "metrics")
+      .doc("Custom metric labels sent from the client in each application heartbeat and applied " +
+        "to client metrics exposed on the master's Prometheus endpoint. " +
+        "Labels' pattern is: `<label1_key>=<label1_value>[,<label2_key>=<label2_value>]*`; e.g. `env=prod,version=1`")
+      .version("0.7.0")
+      .stringConf
+      .toSequence
+      .checkValue(
+        labels => labels.map(_ => Try(Utils.parseKeyValuePair(_))).forall(_.isSuccess),
+        "Allowed pattern is: `<label1_key>=<label1_value>[,<label2_key>=<label2_value>]*`")
+      .createWithDefault(Seq.empty)
+
+  val CLIENT_METRICS_FINAL_HEARTBEAT_TIMEOUT: ConfigEntry[Long] =
+    buildConf("celeborn.client.metrics.finalHeartbeat.timeout")
+      .categories("client", "metrics")
+      .doc("Maximum time to wait for the master to acknowledge the final application heartbeat " +
+        "sent on shutdown, which flushes the remaining client metrics.")
+      .version("1.0.0")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .createWithDefaultString("5s")
+
   val METRICS_WORKER_APP_TOP_RESOURCE_CONSUMPTION_COUNT: ConfigEntry[Int] =
     buildConf("celeborn.metrics.worker.app.topResourceConsumption.count")
       .categories("metrics")
       .doc("Size for top items about top resource consumption applications list of worker. " +
-        "The top resource consumption is determined by sum of diskBytesWritten and hdfsBytesWritten. " +
+        "The top resource consumption is determined by sum of diskBytesWritten, hdfsBytesWritten, " +
+        "s3BytesWritten and ossBytesWritten. " +
         "The top resource consumption count prevents the total number of metrics from exceeding the metrics capacity. " +
         "Note: This will add applicationId as label which is considered as a high cardinality label, " +
         "be careful enabling it on metrics systems that are not optimized for high cardinality columns.")
@@ -6028,7 +6298,8 @@ object CelebornConf extends Logging {
       .categories("metrics")
       .doc("Threshold of bytes written for top resource consumption applications list of worker. " +
         "The application which has bytes written less than this threshold will not be included " +
-        "in the top resource consumption list, including diskBytesWritten and hdfsBytesWritten.")
+        "in the top resource consumption list, including diskBytesWritten, hdfsBytesWritten, " +
+        "s3BytesWritten and ossBytesWritten.")
       .version("0.6.0")
       .bytesConf(ByteUnit.BYTE)
       .createWithDefault(0)
@@ -6098,6 +6369,234 @@ object CelebornConf extends Logging {
         " do add `org.apache.celeborn.common.metrics.sink.LoggerSink` to metrics.properties.")
       .booleanConf
       .createWithDefault(false)
+
+  val SCALE_METRICS_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.metrics.worker.scale.enabled")
+      .categories("metrics")
+      .version("1.0.0")
+      .doc("Whether to collect worker metrics for automatic scaling and report them through " +
+        "worker heartbeats. Independent of celeborn.metrics.enabled. " +
+        "When false, the collector is not created or started.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val SCALE_METRIC_COLLECTOR_CLASS_NAME: ConfigEntry[String] =
+    buildConf("celeborn.metrics.worker.scale.collector.class")
+      .categories("metrics")
+      .version("1.0.0")
+      .doc("Class name of the worker metric collector used by automatic scaling.")
+      .stringConf
+      .createWithDefault(
+        "org.apache.celeborn.service.deploy.worker.metrics.DefaultScaleMetricCollector")
+
+  val SCALE_METRIC_INTERVAL: ConfigEntry[Long] =
+    buildConf("celeborn.metrics.worker.scale.collect.interval")
+      .categories("metrics")
+      .version("1.0.0")
+      .doc("Delay between collection tasks in the default worker scaling metric collector. " +
+        "The first sample is collected after this delay. " +
+        "Reporting follows the worker heartbeat schedule, independently of this interval.")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .checkValue(_ > 0, "Worker metric interval must be positive")
+      .createWithDefaultString("5s")
+
+  val SCALE_METRIC_MEMORY_WINDOW_SIZE: ConfigEntry[Int] =
+    buildConf("celeborn.metrics.worker.scale.memory.slidingWindow.size")
+      .categories("metrics")
+      .version("1.0.0")
+      .doc("Number of memory usage samples averaged by the default worker scaling metric " +
+        "collector. Only MemoryPressureRatio uses this window; disk and system load metrics " +
+        "do not. Each sample follows MemoryManager pressure accounting: Netty-tracked direct " +
+        "memory plus memory reserved for sorting. The averaged value is divided by the worker's " +
+        "maximum direct memory. This is not a measurement of total actual direct memory usage. " +
+        "The collector reports NaN for memory pressure until the window fills.")
+      .intConf
+      .checkValue(_ > 0, "Worker metric memory window size must be positive")
+      .createWithDefault(6)
+
+  val SCALE_MANAGER_CLASS_NAME: OptionalConfigEntry[String] =
+    buildConf("celeborn.scale.manager.class")
+      .categories("master")
+      .version("1.0.0")
+      .doc("ScaleManager implementation class with a CelebornConf constructor. " +
+        "Master calls init, start and stop; init and start must return promptly and schedule " +
+        "background work asynchronously, and the implementation must handle HA leadership. " +
+        "If init or start fails with a non-fatal exception, Master disables autoscaling and " +
+        "calls stop for cleanup. " +
+        "The implementation must tolerate stop after partial startup. " +
+        "Unset disables autoscaling.")
+      .stringConf
+      .checkValue(_.trim.nonEmpty, "ScaleManager class name must not be empty.")
+      .createOptional
+
+  val SCALE_CHECK_INTERVAL: ConfigEntry[Long] =
+    buildConf("celeborn.scale.check.interval")
+      .categories("master")
+      .version("1.0.0")
+      .doc("Interval between checks in AbstractScaleManager. Must be at least 1 ms.")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .checkValue(_ > 0, "Scale check interval must be positive.")
+      .createWithDefaultString("30s")
+
+  val SCALE_WORKER_NUMBER_MIN: ConfigEntry[Int] =
+    buildConf("celeborn.scale.workerNumber.min")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Minimum worker count used for scale-down. Active alignment below this minimum " +
+        "is controlled by celeborn.scale.workerNumber.min.alignEnabled. " +
+        "Excluded workers increase the minimum for the corresponding decision branch.")
+      .intConf
+      .checkValue(_ > 0, "Minimum worker count must be positive")
+      .createWithDefault(10)
+
+  val SCALE_WORKER_NUMBER_MAX: ConfigEntry[Int] =
+    buildConf("celeborn.scale.workerNumber.max")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Maximum worker count used for demand estimates and exclusion compensation. " +
+        "Excess pending replicas can be canceled directly. Retirement of registered workers " +
+        "follows the scale-down step budget.")
+      .intConf
+      .checkValue(_ > 0, "Maximum worker count must be positive")
+      .createWithDefault(2000)
+
+  val SCALE_WORKER_NUMBER_MIN_ALIGN_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.scale.workerNumber.min.alignEnabled")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Whether to use the configured minimum as a floor for calculated replica targets. " +
+        "Excluded workers are added to this floor, which is capped by the maximum worker count. " +
+        "Minimum alignment can exceed the scale-up step budget. " +
+        "Worker count limits, load thresholds, and step budgets take effect only when a scale " +
+        "manager uses the worker-count calculator and applies its targets to the platform. " +
+        "Worker metric collection supplies inputs to the calculator.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val SCALE_UP_MEMORY_PRESSURE_RATIO: ConfigEntry[Double] =
+    buildConf("celeborn.scale.up.memoryPressure.ratio")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Average MemoryPressureRatio above which to consider scale-up. The metric averages " +
+        "Netty-tracked direct memory plus sorting reservations over the memory window and divides " +
+        "by maximum direct memory; it does not measure total actual direct memory usage. " +
+        "Also divides the sum of worker ratios to estimate the required worker count.")
+      .doubleConf
+      .checkValue(v => v > 0 && v <= 1, "Scale-up memory pressure ratio must be in (0, 1]")
+      .createWithDefault(0.5)
+
+  val SCALE_DOWN_MEMORY_PRESSURE_RATIO: ConfigEntry[Double] =
+    buildConf("celeborn.scale.down.memoryPressure.ratio")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Average MemoryPressureRatio below which to consider scale-down. The metric averages " +
+        "Netty-tracked direct memory plus sorting reservations over the memory window and divides " +
+        "by maximum direct memory; it does not measure total actual direct memory usage. " +
+        "Must be below the scale-up ratio; also used to estimate the required worker count.")
+      .doubleConf
+      .checkValue(v => v > 0 && v <= 1, "Scale-down memory pressure ratio must be in (0, 1]")
+      .createWithDefault(0.3)
+
+  val SCALE_UP_SYSTEM_LOAD_RATIO: ConfigEntry[Double] =
+    buildConf("celeborn.scale.up.systemLoad.ratio")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Average last-minute system load divided by processor count above which to consider " +
+        "scale-up. Also used to estimate the required worker count; values above one are allowed.")
+      .doubleConf
+      .checkValue(
+        v => v > 0 && !v.isInfinity,
+        "Scale-up system load ratio must be finite and positive")
+      .createWithDefault(0.5)
+
+  val SCALE_DOWN_SYSTEM_LOAD_RATIO: ConfigEntry[Double] =
+    buildConf("celeborn.scale.down.systemLoad.ratio")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Average normalized system load below which to consider scale-down. " +
+        "Must be below the scale-up ratio; also used to estimate the required worker count.")
+      .doubleConf
+      .checkValue(
+        v => v > 0 && !v.isInfinity,
+        "Scale-down system load ratio must be finite and positive")
+      .createWithDefault(0.3)
+
+  val SCALE_UP_DISK_RATIO: ConfigEntry[Double] =
+    buildConf("celeborn.scale.up.diskSpace.ratio")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Average allocatable disk used ratio above which to consider scale-up. " +
+        "Also used to estimate the required worker count.")
+      .doubleConf
+      .checkValue(v => v > 0 && v <= 1, "Scale-up disk ratio must be in (0, 1]")
+      .createWithDefault(0.5)
+
+  val SCALE_DOWN_DISK_RATIO: ConfigEntry[Double] =
+    buildConf("celeborn.scale.down.diskSpace.ratio")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Average allocatable disk used ratio below which to consider scale-down. " +
+        "Must be below the scale-up ratio; also used to estimate the required worker count.")
+      .doubleConf
+      .checkValue(v => v > 0 && v <= 1, "Scale-down disk ratio must be in (0, 1]")
+      .createWithDefault(0.3)
+
+  val SCALE_UP_POLICY_STEP_NUMBER: ConfigEntry[Int] =
+    buildConf("celeborn.scale.up.policy.step.number")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Fixed scale-up budget. The policy uses the largest of this value, three workers, " +
+        "and the scale-up percentage budget, capped by the estimated difference.")
+      .intConf
+      .checkValue(_ > 0, "Scale-up step number must be positive")
+      .createWithDefault(5)
+
+  val SCALE_DOWN_POLICY_STEP_NUMBER: ConfigEntry[Int] =
+    buildConf("celeborn.scale.down.policy.step.number")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Maximum fixed budget for retiring registered workers. The policy uses the smallest " +
+        "of this value, the percentage budget, and the estimated difference, with at least one " +
+        "worker if needed. Pending replicas can be canceled without consuming this budget.")
+      .intConf
+      .checkValue(_ > 0, "Scale-down step number must be positive")
+      .createWithDefault(5)
+
+  val SCALE_UP_POLICY_PERCENT: ConfigEntry[Double] =
+    buildConf("celeborn.scale.up.policy.percent")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Scale-up budget as a fraction of the available workers selected for metric " +
+        "calculation (excluding excluded workers), rounded down. " +
+        "Combined with the fixed budget and the three-worker minimum budget using the maximum.")
+      .doubleConf
+      .checkValue(v => v > 0 && v <= 1, "Scale-up percent must be in (0, 1]")
+      .createWithDefault(0.1)
+
+  val SCALE_DOWN_POLICY_PERCENT: ConfigEntry[Double] =
+    buildConf("celeborn.scale.down.policy.percent")
+      .categories("master")
+      .dynamic
+      .version("1.0.0")
+      .doc("Scale-down budget as a fraction of registered workers (including Idle, automatically " +
+        "decommissioning and excluded workers), rounded down. Combined with the fixed budget " +
+        "and the estimated difference using the minimum. Pending replicas can be canceled " +
+        "without consuming this budget.")
+      .doubleConf
+      .checkValue(v => v > 0 && v <= 1, "Scale-down percent must be in (0, 1]")
+      .createWithDefault(0.1)
 
   val IDENTITY_PROVIDER: ConfigEntry[String] =
     buildConf("celeborn.identity.provider")
@@ -6238,6 +6737,31 @@ object CelebornConf extends Logging {
       .intConf
       .checkValue(v => v > 0, "Value must be positive")
       .createWithDefault(10000)
+
+  val COLUMNAR_SHUFFLE_BATCH_SIZE_IN_BYTES_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.columnarShuffle.batch.sizeInBytes.enabled")
+      .categories("columnar-shuffle")
+      .version("1.0.0")
+      .doc("Whether to also push a columnar batch once its estimated size in bytes reaches " +
+        "`celeborn.columnarShuffle.batch.sizeInBytes.threshold`, in addition to the row " +
+        s"limit `${COLUMNAR_SHUFFLE_BATCH_SIZE.key}`. This limits how much row data each " +
+        "partition buffers when rows are wide, e.g. with long strings. Column buffers are " +
+        s"still pre-sized for `${COLUMNAR_SHUFFLE_BATCH_SIZE.key}` rows.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val COLUMNAR_SHUFFLE_BATCH_SIZE_IN_BYTES_THRESHOLD: ConfigEntry[Long] =
+    buildConf("celeborn.columnarShuffle.batch.sizeInBytes.threshold")
+      .categories("columnar-shuffle")
+      .version("1.0.0")
+      .doc("Estimated size in bytes at which a columnar batch is pushed, when " +
+        "`celeborn.columnarShuffle.batch.sizeInBytes.enabled` is true. The size is estimated " +
+        "from the uncompressed size of the rows added to the batch. The default matches " +
+        s"`${CLIENT_PUSH_BUFFER_MAX_SIZE.key}`, the per-partition buffer of the row-based " +
+        "hash writer.")
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v > 0, "Value must be positive")
+      .createWithDefaultString("64k")
 
   val COLUMNAR_SHUFFLE_OFF_HEAP_ENABLED: ConfigEntry[Boolean] =
     buildConf("celeborn.columnarShuffle.offHeap.enabled")
@@ -6579,6 +7103,37 @@ object CelebornConf extends Logging {
       .version("0.5.0")
       .timeConf(TimeUnit.MILLISECONDS)
       .createWithDefaultString("30s")
+
+  val TRANSPORT_CLIENT_BOOTSTRAP_CLASSES: ConfigEntry[Seq[String]] =
+    buildConf("celeborn.<module>.client.bootstrap.classes")
+      .categories("network", "security")
+      .version("1.0.0")
+      .doc("Ordered TransportClientBootstrap classes with a public TransportConf or no-argument " +
+        "constructor. Run before the caller's bootstraps, including native SASL when enabled. " +
+        "Applies only to the exact transport module; does not inherit parent module settings. " +
+        "Instances are owned and closed by the transport context. " +
+        "When composing with native authentication, leave `TransportClient.clientId` to the native " +
+        "layer or set the same Celeborn application ID. Keep independent plugin identities in " +
+        "per-connection state.")
+      .stringConf
+      .toSequence
+      .createWithDefault(Seq.empty)
+
+  val TRANSPORT_SERVER_BOOTSTRAP_CLASSES: ConfigEntry[Seq[String]] =
+    buildConf("celeborn.<module>.server.bootstrap.classes")
+      .categories("network", "security")
+      .version("1.0.0")
+      .doc("Ordered TransportServerBootstrap classes with a public TransportConf or no-argument " +
+        "constructor. Receive requests in configuration order before the caller's handlers, " +
+        "including native SASL when enabled. Applies only to the exact transport module; " +
+        "does not inherit parent module settings. " +
+        "Instances are owned and closed by the transport context. " +
+        "When composing with native authentication, leave `TransportClient.clientId` to the native " +
+        "layer or set the same Celeborn application ID. Keep independent plugin identities in " +
+        "per-connection state.")
+      .stringConf
+      .toSequence
+      .createWithDefault(Seq.empty)
 
   val INTERNAL_PORT_ENABLED: ConfigEntry[Boolean] =
     buildConf("celeborn.internal.port.enabled")

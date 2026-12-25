@@ -42,6 +42,8 @@ enum Type {
   ReviseLostShuffles = 29;
 
   RegisterApplicationInfo = 30;
+
+  BatchHeartbeat = 31;
 }
 
 enum WorkerEventType {
@@ -74,6 +76,7 @@ message ResourceRequest {
   optional ReportWorkerDecommissionRequest reportWorkerDecommissionRequest = 24;
   optional BatchUnregisterShuffleRequest batchUnregisterShuffleRequest = 25;
   optional RegisterApplicationInfoRequest registerApplicationInfoRequest = 26;
+  optional BatchHeartbeatRequest batchHeartbeatRequest = 27;
   optional ReviseLostShufflesRequest reviseLostShufflesRequest = 102;
 }
 
@@ -106,6 +109,11 @@ message BatchUnregisterShuffleRequest {
   repeated string shuffleKeys = 1;
 }
 
+message BatchHeartbeatRequest {
+  repeated WorkerHeartbeatRequest workerHeartbeats = 1;
+  repeated AppHeartbeatRequest appHeartbeats = 2;
+}
+
 message HeartbeatInfo {
   string appId = 1;
   int64 totalWritten = 2;
@@ -124,6 +132,9 @@ message AppHeartbeatRequest {
   HeartbeatInfo heartbeatInfo = 7;
   optional int64 applicationCount = 8;
   map<string, int64> applicationFallbackCounts = 9;
+  map<string, int64> clientGauges = 10;
+  map<string, string> clientMetricLabels = 11;
+  map<string, int64> clientCounters = 12;
 }
 
 message AppLostRequest {
@@ -141,6 +152,8 @@ message WorkerLostRequest {
   int32 pushPort = 3;
   int32 fetchPort = 4 ;
   int32 replicatePort = 5;
+  reserved 6; // Ratis reads field 6 as PbWorkerAddress.internalPort.
+  string registrationId = 7;
 }
 
 message WorkerHeartbeatRequest {
@@ -155,6 +168,7 @@ message WorkerHeartbeatRequest {
   map<string, int64> estimatedAppDiskUsage = 9; // deprecated
   bool highWorkload = 10;
   optional WorkerStatus workerStatus = 11;
+  string registrationId = 12;
 }
 
 message WorkerStatus {
@@ -182,6 +196,7 @@ message RegisterWorkerRequest {
   map<string, ResourceConsumption> userResourceConsumption = 7;
   int32 internalPort = 8;
   optional string networkLocation = 9;
+  string registrationId = 10;
 }
 
 message ReportWorkerUnavailableRequest {
@@ -221,12 +236,17 @@ message ResourceConsumption {
   int64 hdfsBytesWritten = 3;
   int64 hdfsFileCount = 4;
   map<string, ResourceConsumption> subResourceConsumption = 5;
+  int64 s3BytesWritten = 6;
+  int64 s3FileCount = 7;
+  int64 ossBytesWritten = 8;
+  int64 ossFileCount = 9;
 }
 
 enum Status {
   UNKNOWN = 0;
   OK = 1;
   INTERNAL_ERROR= 2;
+  ALREADY_EXISTS = 3;
 }
 
 message ResourceResponse {

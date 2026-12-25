@@ -27,6 +27,7 @@ import scala.util.Random
 
 import com.google.common.collect.Lists
 import org.apache.hadoop.shaded.org.apache.commons.lang3.RandomStringUtils
+import org.roaringbitmap.RoaringBitmap
 
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.common.identity.UserIdentifier
@@ -151,7 +152,15 @@ class PbSerDeUtilsTest extends CelebornFunSuite {
   mountPoints.add("/mnt")
   val cache = JavaUtils.newConcurrentHashMap[String, UserIdentifier]()
 
-  val resourceConsumption1 = ResourceConsumption(1000, 2000, 3000, 4000)
+  val resourceConsumption1 = ResourceConsumption(
+    1000,
+    2000,
+    3000,
+    4000,
+    s3BytesWritten = 5000,
+    s3FileCount = 6000,
+    ossBytesWritten = 7000,
+    ossFileCount = 8000)
   val resourceConsumption2 = ResourceConsumption(
     2000,
     4000,
@@ -410,6 +419,66 @@ class PbSerDeUtilsTest extends CelebornFunSuite {
     assert(restoredFileInfo6.isDFS && restoredFileInfo6.isS3)
   }
 
+  test("fromAndToPbFileInfo with MapFileMeta without segment granularity") {
+    // A worker creates MAP file metas with the no-arg constructor and only sets the
+    // buffer size and subpartition count on handshake.
+    val mapFileMeta = new MapFileMeta()
+    mapFileMeta.setBufferSize(32 * 1024)
+    mapFileMeta.setNumSubPartitions(8)
+    val mapFileInfo = new DiskFileInfo(
+      userIdentifier1,
+      true,
+      mapFileMeta,
+      file1.getAbsolutePath,
+      StorageInfo.Type.HDD,
+      6000L)
+
+    val restoredMeta = PbSerDeUtils.fromPbFileInfo(PbSerDeUtils.toPbFileInfo(mapFileInfo))
+      .getFileMeta.asInstanceOf[MapFileMeta]
+    assert(restoredMeta.getBufferSize == 32 * 1024)
+    assert(restoredMeta.getNumSubpartitions == 8)
+    assert(!restoredMeta.isSegmentGranularityVisible)
+    assert(restoredMeta.isWriterClosed)
+    assert(!restoredMeta.hasPartitionSegmentIds)
+    assert(restoredMeta.getSubPartitionSegmentIndexes == null)
+    assert(restoredMeta.getSegmentIdByFirstBufferIndex(0, 0) == null)
+
+    val files = JavaUtils.newConcurrentHashMap[String, DiskFileInfo]()
+    files.put("mapFile", mapFileInfo)
+    val restoredFiles = PbSerDeUtils.fromPbFileInfoMap(
+      PbSerDeUtils.toPbFileInfoMap(files),
+      JavaUtils.newConcurrentHashMap[String, UserIdentifier](),
+      mountPoints)
+    val restoredFile = restoredFiles.get("mapFile")
+    assert(restoredFile.getFilePath == mapFileInfo.getFilePath)
+    assert(restoredFile.getFileLength == mapFileInfo.getFileLength)
+    assert(restoredFile.getFileMeta.asInstanceOf[MapFileMeta].getNumSubpartitions == 8)
+  }
+
+  test("fromAndToPbFileInfo with MapFileMeta with segment granularity") {
+    val mapFileMeta = new MapFileMeta()
+    mapFileMeta.setBufferSize(32 * 1024)
+    mapFileMeta.setNumSubPartitions(2)
+    mapFileMeta.setSegmentGranularityVisible(true)
+    mapFileMeta.addPartitionSegmentId(1, 3)
+    mapFileMeta.addSegmentIdAndFirstBufferIndex(1, 5, 3)
+    val mapFileInfo = new DiskFileInfo(
+      userIdentifier1,
+      true,
+      mapFileMeta,
+      file1.getAbsolutePath,
+      StorageInfo.Type.HDD,
+      6000L)
+
+    val restoredMeta = PbSerDeUtils.fromPbFileInfo(PbSerDeUtils.toPbFileInfo(mapFileInfo))
+      .getFileMeta.asInstanceOf[MapFileMeta]
+    assert(restoredMeta.isSegmentGranularityVisible)
+    assert(restoredMeta.hasPartitionSegmentIds)
+    assert(restoredMeta.getPartitionWritingSegmentId(1) == 3)
+    assert(restoredMeta.getSegmentIdByFirstBufferIndex(1, 5) == 3)
+    assert(restoredMeta.getSegmentIdByFirstBufferIndex(0, 5) == null)
+  }
+
   test("fromAndToPbUserIdentifier") {
     val pbUserIdentifier = PbSerDeUtils.toPbUserIdentifier(userIdentifier1)
     val restoredUserIdentifier = PbSerDeUtils.fromPbUserIdentifier(pbUserIdentifier)
@@ -459,6 +528,45 @@ class PbSerDeUtilsTest extends CelebornFunSuite {
     val restoredPartitionLocation = PbSerDeUtils.fromPbPartitionLocation(pbPartitionLocation)
 
     assert(restoredPartitionLocation.equals(partitionLocation1))
+  }
+
+  test("fromAndToPbPartitionLocation preserves lazy and peer bitmaps") {
+    val primary =
+      new PartitionLocation(10, 0, "host1", 10, 11, 12, 13, PartitionLocation.Mode.PRIMARY)
+    val replica =
+      new PartitionLocation(10, 0, "host2", 20, 21, 22, 23, PartitionLocation.Mode.REPLICA)
+    val primaryBitmap = new RoaringBitmap()
+    primaryBitmap.add(1)
+    val replicaBitmap = new RoaringBitmap()
+    replicaBitmap.add(2)
+    primary.setMapIdBitMap(primaryBitmap)
+    replica.setMapIdBitMap(replicaBitmap)
+    primary.setPeer(replica)
+    replica.setPeer(primary)
+
+    val restored = PbSerDeUtils.fromPbPartitionLocation(
+      PbSerDeUtils.toPbPartitionLocation(primary))
+
+    assert(restored.hasPeer)
+    assert(restored.getMapIdBitMap.contains(1))
+    assert(!restored.getMapIdBitMap.contains(2))
+    assert(restored.getPeer.getMapIdBitMap.contains(2))
+    assert(!restored.getPeer.getMapIdBitMap.contains(1))
+
+    val (packedPrimaries, _) = fromPbPackedPartitionLocationsPair(
+      toPbPackedPartitionLocationsPair(List(primary)))
+    val packedRestored = packedPrimaries.get(0)
+    assert(packedRestored.hasPeer)
+    assert(packedRestored.getMapIdBitMap.contains(1))
+    assert(!packedRestored.getMapIdBitMap.contains(2))
+    assert(packedRestored.getPeer.getMapIdBitMap.contains(2))
+    assert(!packedRestored.getPeer.getMapIdBitMap.contains(1))
+
+    val withoutBitmap =
+      new PartitionLocation(11, 0, "host3", 30, 31, 32, 33, PartitionLocation.Mode.PRIMARY)
+    val restoredWithoutBitmap = PbSerDeUtils.fromPbPartitionLocation(
+      PbSerDeUtils.toPbPartitionLocation(withoutBitmap))
+    assert(restoredWithoutBitmap.getMapIdBitMapIfPresent == null)
   }
 
   test("fromAndToPbWorkerResource") {
@@ -694,6 +802,9 @@ class PbSerDeUtilsTest extends CelebornFunSuite {
 
     assert(primaryLocations.zip(locs1.asScala).count(x => x._1 != x._2) == 0)
     assert(replicaLocations.zip(locs2.asScala).count(x => x._1 != x._2) == 0)
+    (locs1.asScala ++ locs2.asScala).foreach { loc =>
+      assert(loc.hasPeer)
+    }
 
     assert(packedWorkerResourceSize < workerResourceSize)
     log.info(s"Packed size : ${packedWorkerResourceSize} unpacked size :${workerResourceSize}")
@@ -703,6 +814,10 @@ class PbSerDeUtilsTest extends CelebornFunSuite {
 
   test("serializationComparasion") {
     testSerializationPerformance(100)
+  }
+
+  test("packed partition location serde remains compact at scale") {
+    testSerializationPerformance(1000)
   }
 
   test("GetReduceFileGroup with primary and replica locations") {

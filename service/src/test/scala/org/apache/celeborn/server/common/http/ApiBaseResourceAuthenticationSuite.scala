@@ -22,15 +22,19 @@ import java.util.Base64
 import javax.servlet.http.HttpServletResponse
 import javax.ws.rs.core.MediaType
 
+import scala.collection.JavaConverters._
+
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.authentication.HttpAuthSchemes
 import org.apache.celeborn.common.network.TestHelper
 import org.apache.celeborn.server.common.http.HttpAuthUtils.AUTHORIZATION_HEADER
+import org.apache.celeborn.server.common.http.api.HealthCheckResponse
 import org.apache.celeborn.server.common.http.authentication.{UserDefinedPasswordAuthenticationProviderImpl, UserDefineTokenAuthenticationProviderImpl}
 
 abstract class ApiBaseResourceAuthenticationSuite extends HttpTestHelper {
   val administers = Seq("celeborn", "celeborn2")
   celebornConf
+    .set("celeborn.test.http.authentication.marker", "authentication-test-value")
     .set(CelebornConf.METRICS_ENABLED.key, "true")
     .set(
       CelebornConf.METRICS_CONF.key,
@@ -93,6 +97,12 @@ abstract class ApiBaseResourceAuthenticationSuite extends HttpTestHelper {
     }
   }
 
+  test("health api does not need authentication") {
+    val response = webTarget.path("healthz").request(MediaType.APPLICATION_JSON).get()
+    assert(HttpServletResponse.SC_OK == response.getStatus)
+    assert(response.readEntity(classOf[HealthCheckResponse]).healthy)
+  }
+
   test("swagger api do not need authentication") {
     Seq("swagger", "docs", "help").foreach { path =>
       val response = webTarget.path(path).request(MediaType.TEXT_HTML).get()
@@ -142,6 +152,53 @@ abstract class ApiBaseResourceAuthenticationSuite extends HttpTestHelper {
         // pass the admin privilege check, but the api is not found
         assert(HttpServletResponse.SC_NOT_FOUND == response.getStatus)
       }
+    }
+  }
+
+  test("request without Authorization header gets 401 with WWW-Authenticate challenges") {
+    // The suite configures BASIC + BEARER schemes; a request with no Authorization header must be
+    // challenged with one WWW-Authenticate value per registered scheme. The Basic challenge carries
+    // a realm (RFC 7617), other schemes use their bare token.
+    val response = webTarget.path("shuffle").request(MediaType.TEXT_PLAIN).get()
+    assert(HttpServletResponse.SC_UNAUTHORIZED == response.getStatus)
+
+    val challenges =
+      response.getStringHeaders.get(HttpAuthUtils.WWW_AUTHENTICATE_HEADER).asScala.toSet
+    assert(challenges.contains("Basic realm=\"Celeborn\""))
+    assert(challenges.contains(HttpAuthSchemes.BEARER.toString))
+  }
+
+  test("request with unmatched Authorization scheme keeps 401 and original error") {
+    // An Authorization header that matches no configured handler must still 401 and must NOT be
+    // challenged (no new WWW-Authenticate added for it).
+    val response = webTarget.path("shuffle")
+      .request(MediaType.TEXT_PLAIN)
+      .header(AUTHORIZATION_HEADER, "Digest realm=\"x\"")
+      .get()
+    assert(HttpServletResponse.SC_UNAUTHORIZED == response.getStatus)
+  }
+
+  test("incomplete Basic credentials keep the challenge and do not return resource data") {
+    val authenticated = webTarget.path("conf").request(MediaType.TEXT_PLAIN)
+      .header(AUTHORIZATION_HEADER, basicAuthorizationHeader("user", "password")).get()
+    try {
+      assert(authenticated.getStatus == HttpServletResponse.SC_OK)
+      assert(authenticated.readEntity(classOf[String])
+        .contains("celeborn.test.http.authentication.marker"))
+    } finally authenticated.close()
+
+    Seq("user", "user:", ":password", " : ").foreach { credentials =>
+      val authorization = "Basic " + Base64.getEncoder.encodeToString(
+        credentials.getBytes(StandardCharsets.UTF_8))
+      val response = webTarget.path("conf").request(MediaType.TEXT_PLAIN)
+        .header(AUTHORIZATION_HEADER, authorization).get()
+      try {
+        assert(response.getStatus == HttpServletResponse.SC_UNAUTHORIZED)
+        assert(response.getHeaderString(HttpAuthUtils.WWW_AUTHENTICATE_HEADER) ==
+          "Basic realm=\"Celeborn\"")
+        assert(!response.readEntity(classOf[String])
+          .contains("celeborn.test.http.authentication.marker"))
+      } finally response.close()
     }
   }
 }

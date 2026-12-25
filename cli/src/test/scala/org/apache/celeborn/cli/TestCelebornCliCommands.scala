@@ -17,15 +17,23 @@
 
 package org.apache.celeborn.cli
 
-import java.io.{ByteArrayOutputStream, File, PrintStream}
+import java.io.{ByteArrayOutputStream, PrintStream}
+import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Paths}
+import java.nio.file.{Files, Path}
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicReference
+
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.sun.net.httpserver.{HttpExchange, HttpHandler, HttpServer}
+import org.apache.commons.io.FileUtils
+import picocli.CommandLine.ExitCode
 
 import org.apache.celeborn.CelebornFunSuite
 import org.apache.celeborn.cli.config.CliConfigManager
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.authentication.HttpAuthSchemes
+import org.apache.celeborn.rest.v1.model.WorkerExitRequest
 import org.apache.celeborn.server.common.http.authentication.{UserDefinedPasswordAuthenticationProviderImpl, UserDefineTokenAuthenticationProviderImpl}
 import org.apache.celeborn.service.deploy.MiniClusterFeature
 import org.apache.celeborn.service.deploy.master.Master
@@ -59,8 +67,12 @@ class TestCelebornCliCommands extends CelebornFunSuite with MiniClusterFeature {
 
   protected var master: Master = _
   protected var worker: Worker = _
+  private var configDir: Path = _
 
   override def beforeAll(): Unit = {
+    super.beforeAll()
+    configDir = Files.createTempDirectory("celeborn-cli-commands")
+    sys.props.put("celeborn.testing.cli.config.file", configDir.resolve("cli.conf").toString)
     logInfo("test initialized, setup celeborn mini cluster")
     val (m, w) = setupMiniClusterWithRandomPorts(
       masterConf = celebornConf.getAll.toMap,
@@ -68,7 +80,6 @@ class TestCelebornCliCommands extends CelebornFunSuite with MiniClusterFeature {
       workerNum = 1)
     master = m
     worker = w.head
-    super.beforeAll()
     val aliasCommand = Array(
       "master",
       "--add-cluster-alias",
@@ -81,21 +92,27 @@ class TestCelebornCliCommands extends CelebornFunSuite with MiniClusterFeature {
   }
 
   override def afterAll(): Unit = {
-    super.afterAll()
-    logInfo("all test complete, stop celeborn mini cluster")
-    shutdownMiniCluster()
-    val removeAliasCommand = Array(
-      "master",
-      "--remove-cluster-alias",
-      "unit-test")
-    captureOutputAndValidateResponse(removeAliasCommand, s"Cluster alias unit-test removed.")
-    val cliConfigManager = new CliConfigManager
-    val aliasExists = cliConfigManager.loadConfig().exists(_.cliConfigData.contains("unit-test"))
-    assert(!aliasExists)
-    if (new File(CliConfigManager.cliConfigFilePath).exists()) {
-      Files.delete(Paths.get(CliConfigManager.cliConfigFilePath))
+    try {
+      logInfo("all test complete, stop celeborn mini cluster")
+      shutdownMiniCluster()
+      val removeAliasCommand = Array(
+        "master",
+        "--remove-cluster-alias",
+        "unit-test")
+      captureOutputAndValidateResponse(removeAliasCommand, s"Cluster alias unit-test removed.")
+      val cliConfigManager = new CliConfigManager
+      val aliasExists = cliConfigManager.loadConfig().exists(_.cliConfigData.contains("unit-test"))
+      assert(!aliasExists)
+    } finally {
+      sys.props.remove("celeborn.testing.cli.config.file")
+      try {
+        if (configDir != null) {
+          FileUtils.deleteDirectory(configDir.toFile)
+        }
+      } finally {
+        super.afterAll()
+      }
     }
-
   }
 
   test("worker --show-worker-info") {
@@ -138,6 +155,51 @@ class TestCelebornCliCommands extends CelebornFunSuite with MiniClusterFeature {
     captureOutputAndValidateResponse(args, "true")
   }
 
+  test("worker --exit with --exit-timeout") {
+    val request = new AtomicReference[WorkerExitRequest]()
+    val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+    server.createContext(
+      "/",
+      new HttpHandler {
+        override def handle(exchange: HttpExchange): Unit = {
+          try {
+            request.set(new ObjectMapper().readValue(
+              exchange.getRequestBody,
+              classOf[WorkerExitRequest]))
+            val response = """{"success":true,"message":"Exit request accepted"}"""
+              .getBytes(StandardCharsets.UTF_8)
+            exchange.getResponseHeaders.set("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, response.length)
+            exchange.getResponseBody.write(response)
+          } finally {
+            exchange.close()
+          }
+        }
+      })
+    server.start()
+    try {
+      val args = Array(
+        "worker",
+        "--hostport",
+        s"127.0.0.1:${server.getAddress.getPort}",
+        "--exit",
+        "DECOMMISSION",
+        "--exit-timeout",
+        "30m")
+      captureOutputAndValidateResponse(args, "Sending worker exit type: DECOMMISSION, timeout: 30m")
+      assert(request.get() != null)
+      assert(request.get().getType == WorkerExitRequest.TypeEnum.DECOMMISSION)
+      assert(request.get().getTimeout == "30m")
+    } finally {
+      server.stop(0)
+    }
+  }
+
+  test("worker --exit-timeout without --exit is rejected") {
+    val args = prepareWorkerArgs() ++ Array("--exit-timeout", "30m")
+    captureErrorAndValidateResponse(args, "Missing required argument(s): --exit=exit_type")
+  }
+
   test("worker --show-conf") {
     val args = prepareWorkerArgs() :+ "--show-conf"
     captureOutputAndValidateResponse(args, "ConfResponse")
@@ -178,6 +240,26 @@ class TestCelebornCliCommands extends CelebornFunSuite with MiniClusterFeature {
     captureOutputAndValidateResponse(args, "ThreadStackResponse")
   }
 
+  test("worker --show-loggers") {
+    val args = prepareWorkerArgs() :+ "--show-loggers"
+    captureOutputAndValidateResponse(args, "LoggerInfos")
+  }
+
+  test("worker --set-loglevel") {
+    val setArgs = prepareWorkerArgs() ++ Array(
+      "--set-loglevel",
+      "--logger-name",
+      "org.apache.celeborn.cli.TestWorkerLogger",
+      "--logger-level",
+      "DEBUG")
+    captureOutputAndValidateResponse(setArgs, "success: true")
+    val showArgs = prepareWorkerArgs() ++ Array(
+      "--show-loggers",
+      "--logger-name",
+      "org.apache.celeborn.cli.TestWorkerLogger")
+    captureOutputAndValidateResponse(showArgs, "level: DEBUG")
+  }
+
   test("master --show-masters-info") {
     cancel("This test is temporarily disabled since HA is not enabled in the unit tests.")
     val args = prepareMasterArgs() :+ "--show-masters-info"
@@ -197,6 +279,32 @@ class TestCelebornCliCommands extends CelebornFunSuite with MiniClusterFeature {
   test("master --show-cluster-shuffles") {
     val args = prepareMasterArgs() :+ "--show-cluster-shuffles"
     captureOutputAndValidateResponse(args, "ShufflesResponse")
+  }
+
+  test("master --unregister-shuffles") {
+    val args = prepareMasterArgs() ++ Array(
+      "--unregister-shuffles",
+      "--apps",
+      "app1",
+      "--shuffleIds",
+      "1,2")
+    captureOutputAndValidateResponse(args, "Unregistered shuffles app1-1, app1-2.")
+  }
+
+  test("master --unregister-shuffles validates inputs") {
+    Seq(
+      Array("--unregister-shuffles", "--shuffleIds", "1,2") ->
+        "Application id and shuffle ids must be provided",
+      Array("--unregister-shuffles", "--apps", "app1") ->
+        "Application id and shuffle ids must be provided",
+      Array("--unregister-shuffles", "--apps", "app1,app2", "--shuffleIds", "1,2") ->
+        "Only one application id can be provided",
+      Array("--unregister-shuffles", "--apps", "app1", "--shuffleIds", "1,invalid") ->
+        "Invalid value for option '--shuffleIds'",
+      Array("--unregister-shuffles", "--apps", "app1", "--shuffleIds", "1,-1") ->
+        "Shuffle ids must be nonnegative").foreach { case (command, expectedError) =>
+      captureErrorAndValidateResponse(prepareMasterArgs() ++ command, expectedError)
+    }
   }
 
   test("master --show-worker-event-info") {
@@ -282,6 +390,26 @@ class TestCelebornCliCommands extends CelebornFunSuite with MiniClusterFeature {
   test("master --show-thread-dump") {
     val args = prepareMasterArgs() :+ "--show-thread-dump"
     captureOutputAndValidateResponse(args, "ThreadStackResponse")
+  }
+
+  test("master --show-loggers") {
+    val args = prepareMasterArgs() :+ "--show-loggers"
+    captureOutputAndValidateResponse(args, "LoggerInfos")
+  }
+
+  test("master --set-loglevel") {
+    val setArgs = prepareMasterArgs() ++ Array(
+      "--set-loglevel",
+      "--logger-name",
+      "org.apache.celeborn.cli.TestMasterLogger",
+      "--logger-level",
+      "DEBUG")
+    captureOutputAndValidateResponse(setArgs, "success: true")
+    val showArgs = prepareMasterArgs() ++ Array(
+      "--show-loggers",
+      "--logger-name",
+      "org.apache.celeborn.cli.TestMasterLogger")
+    captureOutputAndValidateResponse(showArgs, "level: DEBUG")
   }
 
   test("master --exclude-worker and --remove-excluded-worker") {
@@ -385,7 +513,7 @@ class TestCelebornCliCommands extends CelebornFunSuite with MiniClusterFeature {
     val stdoutStream = new ByteArrayOutputStream()
     val stdoutPrintStream = new PrintStream(stdoutStream)
     Console.withOut(stdoutPrintStream) {
-      CelebornCli.main(args)
+      assert(CelebornCli.execute(args) == ExitCode.OK)
     }
     val stdout = stdoutStream.toString
     assert(stdout.nonEmpty && stdout.contains(stdoutValidationString))
@@ -396,9 +524,15 @@ class TestCelebornCliCommands extends CelebornFunSuite with MiniClusterFeature {
       stderrValidationString: String): Unit = {
     val stderrStream = new ByteArrayOutputStream()
     val stderrPrintStream = new PrintStream(stderrStream)
-    System.setErr(new PrintStream(stderrStream))
-    Console.withErr(stderrPrintStream) {
-      CelebornCli.main(args)
+    val originalErr = System.err
+    try {
+      System.setErr(stderrPrintStream)
+      Console.withErr(stderrPrintStream) {
+        assert(CelebornCli.execute(args) == ExitCode.USAGE)
+      }
+    } finally {
+      System.setErr(originalErr)
+      stderrPrintStream.close()
     }
     val stderr = stderrStream.toString
     assert(stderr.nonEmpty && stderr.contains(stderrValidationString))

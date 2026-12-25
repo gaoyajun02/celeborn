@@ -66,7 +66,14 @@ case class ShuffleCommittedInfo(
     // for ReducePartition, number of in flight commit requests to worker
     allInFlightCommitRequestNum: AtomicInteger,
     // for MapPartition, partition id -> number of in flight commit requests
-    partitionInFlightCommitRequestNum: ConcurrentHashMap[Int, AtomicInteger])
+    partitionInFlightCommitRequestNum: ConcurrentHashMap[Int, AtomicInteger]) {
+  private[client] val currentShuffleWritten = new LongAdder()
+
+  // Guarded by this record's monitor.
+  private[client] var reducerResponseSequence = 0L
+  private[client] var lastAcceptedReducerResponseSequence = 0L
+  private[client] var reportedReducerDataLost = false
+}
 
 object CommitManager {
   type CommittedPartitionInfo = ConcurrentHashMap[Int, ShuffleCommittedInfo]
@@ -278,6 +285,14 @@ class CommitManager(appUniqueId: String, val conf: CelebornConf, lifecycleManage
     getCommitHandler(shuffleId).isStageEnd(shuffleId)
   }
 
+  def isStageDataLost(shuffleId: Int): Boolean = {
+    getCommitHandler(shuffleId).isStageDataLost(shuffleId)
+  }
+
+  private[client] def isFinalCommitDataLost(shuffleId: Int): Boolean = {
+    getCommitHandler(shuffleId).isFinalCommitDataLost(shuffleId)
+  }
+
   def isStageEndOrInProcess(shuffleId: Int): Boolean = {
     getCommitHandler(shuffleId).isStageEndOrInProcess(shuffleId)
   }
@@ -324,7 +339,8 @@ class CommitManager(appUniqueId: String, val conf: CelebornConf, lifecycleManage
               committedPartitionInfo,
               lifecycleManager.workerStatusTracker,
               lifecycleManager.rpcSharedThreadPool,
-              commitRetryScheduler)
+              commitRetryScheduler,
+              lifecycleManager)
           case _ => throw new UnsupportedOperationException(
               s"Unexpected ShufflePartitionType for CommitManager: $partitionType")
         }

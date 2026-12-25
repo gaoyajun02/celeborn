@@ -21,6 +21,8 @@ import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 
+import com.google.common.base.Throwables;
+
 import org.apache.celeborn.common.exception.CelebornIOException;
 import org.apache.celeborn.common.exception.PartitionUnRetryAbleException;
 
@@ -52,6 +54,15 @@ public class ExceptionUtils {
     }
   }
 
+  public static InterruptedException findInterruptedException(Throwable throwable) {
+    for (Throwable cause : Throwables.getCausalChain(throwable)) {
+      if (cause instanceof InterruptedException) {
+        return (InterruptedException) cause;
+      }
+    }
+    return null;
+  }
+
   public static String stringifyException(Throwable exception) {
     if (exception == null) {
       return "(null)";
@@ -69,8 +80,9 @@ public class ExceptionUtils {
   }
 
   public static boolean connectFail(String message) {
-    return (message.startsWith("Connection from ") && message.endsWith(" closed"))
-        || (message.equals("Connection reset by peer"))
-        || (message.startsWith("Failed to send request "));
+    return message != null
+        && ((message.startsWith("Connection from ") && message.endsWith(" closed"))
+            || (message.equals("Connection reset by peer"))
+            || (message.startsWith("Failed to send request ")));
   }
 }

@@ -24,6 +24,7 @@ import java.util.concurrent._
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicIntegerArray}
 
 import scala.collection.JavaConverters._
+import scala.util.control.NonFatal
 
 import com.google.common.annotations.VisibleForTesting
 import io.netty.util.HashedWheelTimer
@@ -35,12 +36,12 @@ import org.apache.celeborn.common.exception.CelebornException
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.{DiskInfo, WorkerInfo, WorkerPartitionLocationInfo}
-import org.apache.celeborn.common.metrics.MetricsSystem
+import org.apache.celeborn.common.metrics.{MetricsSystem, WorkerStats}
 import org.apache.celeborn.common.metrics.source.{JVMCPUSource, JVMSource, ResourceConsumptionSource, Role, SystemMiscSource, ThreadPoolSource}
 import org.apache.celeborn.common.network.{CelebornRackResolver, TransportContext}
 import org.apache.celeborn.common.network.protocol.TransportMessagesHelper
 import org.apache.celeborn.common.network.sasl.SaslServerBootstrap
-import org.apache.celeborn.common.network.server.TransportServerBootstrap
+import org.apache.celeborn.common.network.server.{TransportServer, TransportServerBootstrap}
 import org.apache.celeborn.common.network.util.TransportConf
 import org.apache.celeborn.common.protocol.{PartitionType, PbRegisterWorkerResponse, PbWorkerLostResponse, RpcNameConstants, TransportModuleConstants, WorkerEventType}
 import org.apache.celeborn.common.protocol.PbWorkerStatus.State
@@ -55,6 +56,7 @@ import org.apache.celeborn.server.common.{HttpService, Service}
 import org.apache.celeborn.service.deploy.worker.congestcontrol.CongestionController
 import org.apache.celeborn.service.deploy.worker.memory.{ChannelsLimiter, MemoryManager}
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager.ServingState
+import org.apache.celeborn.service.deploy.worker.metrics.{ScaleMetricCollector, ScaleMetricCollectorContext}
 import org.apache.celeborn.service.deploy.worker.monitor.JVMQuake
 import org.apache.celeborn.service.deploy.worker.profiler.JVMProfiler
 import org.apache.celeborn.service.deploy.worker.storage.{PartitionFilesSorter, StorageManager}
@@ -95,6 +97,8 @@ private[celeborn] class Worker(
   private val secretRegistry = new WorkerSecretRegistryImpl(conf.workerApplicationRegistryCacheSize)
 
   private val hasHDFSStorage = conf.hasHDFSStorage
+  private val hasS3Storage = conf.hasS3Storage
+  private val hasOssStorage = conf.hasOssStorage
 
   if (conf.logCelebornConfEnabled) {
     logInfo(getConf)
@@ -188,6 +192,15 @@ private[celeborn] class Worker(
   val memoryManager: MemoryManager = MemoryManager.initialize(conf, storageManager, workerSource)
   memoryManager.registerMemoryListener(storageManager)
 
+  private val scaleMetricCollector =
+    if (conf.scaleMetricsEnabled) {
+      Some(Utils.instantiateClassWithCelebornConf[ScaleMetricCollector](
+        conf.scaleMetricCollectorClassName,
+        conf))
+    } else {
+      None
+    }
+
   val partitionsSorter = new PartitionFilesSorter(memoryManager, conf, workerSource)
 
   if (conf.workerCongestionControlEnabled) {
@@ -225,9 +238,15 @@ private[celeborn] class Worker(
         pushServerLimiter,
         conf.workerPushHeartbeatEnabled,
         workerSource)
-    (
-      transportContext,
-      transportContext.createServer(conf.workerPushPort, getServerBootstraps(transportConf)))
+    try {
+      (
+        transportContext,
+        transportContext.createServer(conf.workerPushPort, getServerBootstraps(transportConf)))
+    } catch {
+      case e: Throwable if NonFatal(e) || e.isInstanceOf[LinkageError] =>
+        Utils.tryLogNonFatalError { transportContext.close() }
+        throw e
+    }
   }
 
   val replicateHandler = new PushDataHandler(workerSource)
@@ -246,10 +265,19 @@ private[celeborn] class Worker(
         replicateLimiter,
         false,
         workerSource)
-    (
-      transportContext,
-      transportContext.createServer(conf.workerReplicatePort),
-      transportContext.createClientFactory())
+    var server: TransportServer = null
+    try {
+      server = transportContext.createServer(conf.workerReplicatePort)
+      val factory = transportContext.createClientFactory()
+      (transportContext, server, factory)
+    } catch {
+      case e: Throwable if NonFatal(e) || e.isInstanceOf[LinkageError] =>
+        if (server != null) {
+          Utils.tryLogNonFatalError { server.close() }
+        }
+        Utils.tryLogNonFatalError { transportContext.close() }
+        throw e
+    }
   }
 
   var fetchHandler: FetchHandler = _
@@ -267,9 +295,15 @@ private[celeborn] class Worker(
         conf.workerFetchHeartbeatEnabled,
         workerSource,
         conf.metricsCollectCriticalEnabled)
-    (
-      transportContext,
-      transportContext.createServer(conf.workerFetchPort, getServerBootstraps(transportConf)))
+    try {
+      (
+        transportContext,
+        transportContext.createServer(conf.workerFetchPort, getServerBootstraps(transportConf)))
+    } catch {
+      case e: Throwable if NonFatal(e) || e.isInstanceOf[LinkageError] =>
+        Utils.tryLogNonFatalError { transportContext.close() }
+        throw e
+    }
   }
 
   private val pushPort = pushServer.getPort
@@ -302,6 +336,15 @@ private[celeborn] class Worker(
 
   // whether this Worker registered to Master successfully
   val registered = new AtomicBoolean(false)
+
+  // Whether the master still knows about this worker, per the last heartbeat response. This is
+  // separate from `registered`, which gates RPC serving and stays true across a re-registration
+  // so that clients can keep fetching data this worker still holds.
+  val registeredInMasterView = new AtomicBoolean(true)
+
+  // Whether `initialize()` finished wiring up the push/fetch/replicate handlers and the
+  // controller endpoint. Registration alone is not enough to serve traffic, see the health check.
+  val initialized = new AtomicBoolean(false)
   val shuffleMapperAttempts: ConcurrentHashMap[String, AtomicIntegerArray] =
     JavaUtils.newConcurrentHashMap[String, AtomicIntegerArray]()
   val shufflePartitionType: ConcurrentHashMap[String, PartitionType] =
@@ -345,6 +388,9 @@ private[celeborn] class Worker(
       conf.workerCleanThreads)
   val asyncReplyPool: ScheduledExecutorService =
     ThreadUtils.newDaemonSingleThreadScheduledExecutor("worker-rpc-async-replier")
+  val deferredPartitionOperationPool: ThreadPoolExecutor = ThreadUtils.newDaemonCachedThreadPool(
+    "worker-deferred-partition-operation",
+    math.max(2, Runtime.getRuntime.availableProcessors()))
   var createWriterThreadPool: ThreadPoolExecutor = _
   val timer = new HashedWheelTimer(ThreadUtils.namedSingleThreadFactory("worker-timer"))
 
@@ -485,8 +531,8 @@ private[celeborn] class Worker(
   // Unreleased partition location count when worker is restarting
   workerSource.addGauge(WorkerSource.UNRELEASED_PARTITION_LOCATION_COUNT) { () =>
     if (shutdown.get()) {
-      partitionLocationInfo.primaryPartitionLocations.size() +
-        partitionLocationInfo.replicaPartitionLocations.size()
+      partitionLocationCount(partitionLocationInfo.primaryPartitionLocations) +
+        partitionLocationCount(partitionLocationInfo.replicaPartitionLocations)
     } else {
       0
     }
@@ -509,6 +555,11 @@ private[celeborn] class Worker(
     }
   }
 
+  private def partitionLocationCount(
+      partitionLocations: WorkerPartitionLocationInfo#PartitionInfo): Int = {
+    partitionLocations.values().asScala.map(_.size()).sum
+  }
+
   private def heartbeatToMaster(): Unit = {
     val activeShuffleKeys = new JHashSet[String]()
     activeShuffleKeys.addAll(partitionLocationInfo.shuffleKeySet)
@@ -519,6 +570,14 @@ private[celeborn] class Worker(
     }.toMap.asJava
     val diskInfos = workerInfo.updateThenGetDiskInfos(currentDiskMap).asScala.values.toSeq
     workerStatusManager.checkIfNeedTransitionStatus()
+    val workerStats: Option[WorkerStats] =
+      try {
+        scaleMetricCollector.flatMap(_.currentWorkerStats())
+      } catch {
+        case NonFatal(e) =>
+          logWarning("Failed to read worker scaling metrics", e)
+          None
+      }
     val response = masterClient.askSync[HeartbeatFromWorkerResponse](
       HeartbeatFromWorker(
         host,
@@ -530,15 +589,32 @@ private[celeborn] class Worker(
         handleResourceConsumption(),
         activeShuffleKeys,
         highWorkload,
-        workerStatusManager.currentWorkerStatus),
+        workerStatusManager.currentWorkerStatus,
+        workerStats,
+        registrationId = workerInfo.registrationId),
       classOf[HeartbeatFromWorkerResponse])
-    response.expiredShuffleKeys.asScala.foreach(shuffleKey => workerInfo.releaseSlots(shuffleKey))
-    cleanTaskQueue.put(response.expiredShuffleKeys)
+    handleHeartbeatResponse(response)
+  }
+
+  private[worker] def handleHeartbeatResponse(response: HeartbeatFromWorkerResponse): Unit = {
+    if (response.registrationId.nonEmpty && response.registrationId != workerInfo.registrationId) {
+      return
+    }
+    if (!response.expiredShuffleKeys.isEmpty) {
+      // A Master being upgraded may still report legacy identifiers as expired.
+      val expired = new JHashSet[String](response.expiredShuffleKeys)
+      expired.removeIf(key => Utils.parseShuffleKeyForCleanup(key).isEmpty)
+      if (!expired.isEmpty) {
+        expired.asScala.foreach(workerInfo.releaseSlots)
+        cleanTaskQueue.put(expired)
+      }
+    }
 
     val workerEvent = response.workerEvent
     workerStatusManager.doTransition(workerEvent)
     if (!response.registered) {
       logError("Worker not registered in master, clean expired shuffle data and register again.")
+      registeredInMasterView.set(false)
       try {
         registerWithMaster()
       } catch {
@@ -551,10 +627,15 @@ private[celeborn] class Worker(
   }
 
   override def initialize(): Unit = {
+    // Exit requests can arrive as soon as the HTTP server or heartbeats start.
+    workerStatusManager.init(this)
     super.initialize()
     logInfo(s"Starting Worker $host:$pushPort:$fetchPort:$replicatePort" +
       s" with ${workerInfo.diskInfos} slots.")
     registerWithMaster()
+    scaleMetricCollector.foreach(_.init(new ScaleMetricCollectorContext(
+      memoryManager,
+      storageManager)))
 
     // start heartbeat
     sendHeartbeatTask = forwardMessageScheduler.scheduleWithFixedDelay(
@@ -568,11 +649,7 @@ private[celeborn] class Worker(
     checkFastFailTask = forwardMessageScheduler.scheduleWithFixedDelay(
       new Runnable {
         override def run(): Unit = Utils.tryLogNonFatalError {
-          unavailablePeers.entrySet().forEach { entry: JMap.Entry[WorkerInfo, Long] =>
-            if (System.currentTimeMillis() - entry.getValue > replicaFastFailDuration) {
-              unavailablePeers.remove(entry.getKey)
-            }
-          }
+          removeExpiredUnavailablePeers(System.currentTimeMillis())
         }
       },
       0,
@@ -603,10 +680,10 @@ private[celeborn] class Worker(
     pushDataHandler.init(this)
     replicateHandler.init(this)
     fetchHandler.init(this)
-    workerStatusManager.init(this)
 
     controller.init(this)
     rpcEnv.setupEndpoint(RpcNameConstants.WORKER_EP, controller)
+    initialized.set(true)
 
     logInfo("Worker started.")
     rpcEnv.awaitTermination()
@@ -618,6 +695,8 @@ private[celeborn] class Worker(
   override def stop(exitKind: Int): Unit = {
     if (!stopped) {
       logInfo("Stopping Worker.")
+
+      scaleMetricCollector.foreach(collector => Utils.tryLogNonFatalError(collector.stop()))
 
       if (jvmProfiler != null) {
         jvmProfiler.stop()
@@ -641,6 +720,7 @@ private[celeborn] class Worker(
         }
         checkFastFailTask = null
       }
+      deferredPartitionOperationPool.shutdown()
       if (exitKind == CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN) {
         forwardMessageScheduler.shutdown()
         replicateThreadPool.shutdown()
@@ -670,6 +750,7 @@ private[celeborn] class Worker(
       replicateServer.shutdown(exitKind)
       fetchServer.shutdown(exitKind)
       pushServer.shutdown(exitKind)
+      replicateClientFactory.close()
       replicateTransportContext.close()
       fetchServerTransportContext.close()
       pushServerTransportContext.close()
@@ -686,6 +767,7 @@ private[celeborn] class Worker(
   }
 
   private def registerWithMaster(): Unit = {
+    workerInfo.registrationId = UUID.randomUUID().toString
     var registerTimeout = conf.registerWorkerTimeout
     val interval = 2000
     var exception: Throwable = null
@@ -705,7 +787,8 @@ private[celeborn] class Worker(
               // StorageManager have update the disk info.
               workerInfo.diskInfos.asScala.toMap,
               handleResourceConsumption().asScala.toMap,
-              MasterClient.genRequestId()),
+              MasterClient.genRequestId(),
+              workerInfo.registrationId),
             classOf[PbRegisterWorkerResponse])
         } catch {
           case throwable: Throwable =>
@@ -719,6 +802,7 @@ private[celeborn] class Worker(
       // Register successfully
       if (null != resp && resp.getSuccess) {
         registered.set(true)
+        registeredInMasterView.set(true)
         logInfo("Register worker successfully.")
         return
       }
@@ -747,7 +831,7 @@ private[celeborn] class Worker(
     ResourceConsumption]): Unit = {
     // Remove application top resource consumption gauges to refresh top resource consumption metrics.
     removeAppResourceConsumption(topApplicationUserIdentifiers.keySet().asScala)
-    // Top resource consumption is determined by diskBytesWritten+hdfsBytesWritten.
+    // Top resource consumption is determined by total bytes written across all storage types.
     userResourceConsumptions.asScala.filter { case (_, resourceConsumption) =>
       CollectionUtils.isNotEmpty(resourceConsumption.subResourceConsumptions)
     }.flatMap { case (userIdentifier, resourceConsumption) =>
@@ -756,12 +840,14 @@ private[celeborn] class Worker(
       }
     }.toSeq
       .sortBy { case (_, _, appConsumption) =>
-        appConsumption.diskBytesWritten + appConsumption.hdfsBytesWritten
+        appConsumption.diskBytesWritten + appConsumption.hdfsBytesWritten +
+          appConsumption.s3BytesWritten + appConsumption.ossBytesWritten
       }
       .reverse
       .take(topAppResourceConsumptionCount).foreach {
         case (appId, userIdentifier, appConsumption) =>
-          if (appConsumption.diskBytesWritten + appConsumption.hdfsBytesWritten >=
+          if (appConsumption.diskBytesWritten + appConsumption.hdfsBytesWritten +
+              appConsumption.s3BytesWritten + appConsumption.ossBytesWritten >=
               topAppResourceConsumptionBytesWrittenThreshold) {
             topApplicationUserIdentifiers.put(appId, userIdentifier)
             gaugeResourceConsumption(userIdentifier, appId, appConsumption)
@@ -798,6 +884,30 @@ private[celeborn] class Worker(
         ResourceConsumptionSource.HDFS_BYTES_WRITTEN,
         resourceConsumptionLabel) { () =>
         computeResourceConsumption(userIdentifier, resourceConsumption).hdfsBytesWritten
+      }
+    }
+    if (hasS3Storage) {
+      resourceConsumptionSource.addGauge(
+        ResourceConsumptionSource.S3_FILE_COUNT,
+        resourceConsumptionLabel) { () =>
+        computeResourceConsumption(userIdentifier, resourceConsumption).s3FileCount
+      }
+      resourceConsumptionSource.addGauge(
+        ResourceConsumptionSource.S3_BYTES_WRITTEN,
+        resourceConsumptionLabel) { () =>
+        computeResourceConsumption(userIdentifier, resourceConsumption).s3BytesWritten
+      }
+    }
+    if (hasOssStorage) {
+      resourceConsumptionSource.addGauge(
+        ResourceConsumptionSource.OSS_FILE_COUNT,
+        resourceConsumptionLabel) { () =>
+        computeResourceConsumption(userIdentifier, resourceConsumption).ossFileCount
+      }
+      resourceConsumptionSource.addGauge(
+        ResourceConsumptionSource.OSS_BYTES_WRITTEN,
+        resourceConsumptionLabel) { () =>
+        computeResourceConsumption(userIdentifier, resourceConsumption).ossBytesWritten
       }
     }
   }
@@ -848,6 +958,14 @@ private[celeborn] class Worker(
       })
     }
 
+  private[worker] def removeExpiredUnavailablePeers(currentTime: Long): Unit = {
+    unavailablePeers.entrySet().forEach { entry: JMap.Entry[WorkerInfo, Long] =>
+      if (currentTime - entry.getValue > replicaFastFailDuration) {
+        unavailablePeers.remove(entry.getKey)
+      }
+    }
+  }
+
   private def removeAppResourceConsumption(applicationIds: Iterable[String]): Unit = {
     applicationIds.foreach { applicationId => removeAppResourceConsumption(applicationId) }
   }
@@ -873,6 +991,22 @@ private[celeborn] class Worker(
         resourceConsumptionLabel)
       resourceConsumptionSource.removeGauge(
         ResourceConsumptionSource.HDFS_BYTES_WRITTEN,
+        resourceConsumptionLabel)
+    }
+    if (hasS3Storage) {
+      resourceConsumptionSource.removeGauge(
+        ResourceConsumptionSource.S3_FILE_COUNT,
+        resourceConsumptionLabel)
+      resourceConsumptionSource.removeGauge(
+        ResourceConsumptionSource.S3_BYTES_WRITTEN,
+        resourceConsumptionLabel)
+    }
+    if (hasOssStorage) {
+      resourceConsumptionSource.removeGauge(
+        ResourceConsumptionSource.OSS_FILE_COUNT,
+        resourceConsumptionLabel)
+      resourceConsumptionSource.removeGauge(
+        ResourceConsumptionSource.OSS_BYTES_WRITTEN,
         resourceConsumptionLabel)
     }
   }
@@ -930,6 +1064,23 @@ private[celeborn] class Worker(
     sb.toString()
   }
 
+  override def healthCheck(): HandleResponse = {
+    val state = workerStatusManager.currentWorkerStatus.getState
+    if (!initialized.get()) {
+      // The HTTP server starts and registration completes before the push/fetch handlers and the
+      // controller endpoint are set up, so a probe in that interval must not report healthy.
+      (false, "worker is still initializing")
+    } else if (!registered.get() || !registeredInMasterView.get()) {
+      (false, "worker is not registered with master")
+    } else if (state != State.Normal) {
+      // Only workers in Normal state are selected when the master offers slots, see
+      // AbstractMetaManager#isWorkerAvailable.
+      (false, s"worker state is $state instead of ${State.Normal}")
+    } else {
+      (true, "")
+    }
+  }
+
   override def listPartitionLocationInfo: String = {
     val sb = new StringBuilder
     sb.append("==================== Partition Location Info =========================\n")
@@ -946,13 +1097,47 @@ private[celeborn] class Worker(
     sb.toString()
   }
 
-  override def exit(exitType: String): String = {
+  @volatile private var effectiveDecommissionTimeoutMs: Long =
+    conf.workerDecommissionForceExitTimeout
+
+  private[worker] def decommissionTimeoutMs: Long = effectiveDecommissionTimeoutMs
+
+  // Called under the status manager's lock, only for an accepted decommission request.
+  private[worker] def configureDecommissionTimeout(timeoutMs: Option[Long]): Unit = {
+    val effectiveTimeoutMs = timeoutMs.getOrElse(conf.workerDecommissionForceExitTimeout)
+    effectiveDecommissionTimeoutMs = effectiveTimeoutMs
+    ShutdownHookManager.get().updateTimeout(effectiveTimeoutMs, TimeUnit.MILLISECONDS)
+    logInfo(s"Worker decommission with forceExitTimeout=${effectiveTimeoutMs}ms " +
+      s"(source=${if (timeoutMs.isDefined) "exit API" else "config"}).")
+  }
+
+  override def exit(exitType: String): String = exit(exitType, null)
+
+  override def exit(exitType: String, timeout: String): String = {
     exitType.toUpperCase(Locale.ROOT) match {
       case "DECOMMISSION" =>
-        ShutdownHookManager.get().updateTimeout(
-          conf.workerDecommissionForceExitTimeout,
-          TimeUnit.MILLISECONDS)
-        workerStatusManager.doTransition(WorkerEventType.Decommission)
+        val overrideMs: Option[Long] =
+          if (timeout != null && timeout.nonEmpty) {
+            try {
+              val ms = Utils.timeStringAsMs(timeout)
+              if (ms > 0) Some(ms)
+              else {
+                logWarning(s"Invalid exit timeout '$timeout', falling back to config. " +
+                  "Use a positive duration like 600s / 30m / 1h.")
+                None
+              }
+            } catch {
+              case NonFatal(e) =>
+                logWarning(
+                  s"Unparseable exit timeout '$timeout', falling back to config. " +
+                    "Use a positive duration like 600s / 30m / 1h.",
+                  e)
+                None
+            }
+          } else {
+            None
+          }
+        workerStatusManager.doTransition(WorkerEventType.Decommission, overrideMs)
       case "GRACEFUL" =>
         workerStatusManager.doTransition(WorkerEventType.Graceful)
       case "IMMEDIATELY" =>
@@ -990,6 +1175,8 @@ private[celeborn] class Worker(
     // make master remove this worker from excluded list.
     logInfo("Worker start to shutdown gracefully")
     workerStatusManager.transitionState(State.InGraceFul)
+    // Reject new writes before the master report, which can block on retries.
+    shutdown.set(true)
     try {
       masterClient.askSync(
         ReportWorkerUnavailable(List(workerInfo).asJava),
@@ -1000,7 +1187,6 @@ private[celeborn] class Worker(
           s"Fail report to master, need wait PartitionLocation auto release: \n$partitionLocationInfo",
           e)
     }
-    shutdown.set(true)
     val interval = conf.workerGracefulShutdownCheckSlotsFinishedInterval
     val timeout = conf.workerGracefulShutdownCheckSlotsFinishedTimeoutMs
     var waitTimes = 0
@@ -1039,11 +1225,14 @@ private[celeborn] class Worker(
 
   def decommissionWorker(): Unit = {
     logInfo("Worker start to decommission")
-    workerStatusManager.transitionState(State.InDecommission)
-    sendWorkerDecommissionToMaster()
+    if (workerStatusManager.currentWorkerStatus.getState != State.InDecommission) {
+      workerStatusManager.transitionState(State.InDecommission)
+    }
+    // Reject new writes before the master report, which can block on retries.
     shutdown.set(true)
+    sendWorkerDecommissionToMaster()
     val interval = conf.workerDecommissionCheckInterval
-    val timeout = conf.workerDecommissionForceExitTimeout
+    val timeout = decommissionTimeoutMs
     var waitTimes = 0
 
     def waitTime: Long = waitTimes * interval
@@ -1069,6 +1258,8 @@ private[celeborn] class Worker(
     // make master remove this worker from excluded list.
     logInfo("Worker start to exit immediately")
     workerStatusManager.transitionState(State.InExit)
+    // Reject new writes before the master report, which can block on retries.
+    shutdown.set(true)
     try {
       masterClient.askSync[PbWorkerLostResponse](
         WorkerLost(
@@ -1077,7 +1268,8 @@ private[celeborn] class Worker(
           pushPort,
           fetchPort,
           replicatePort,
-          MasterClient.genRequestId()),
+          MasterClient.genRequestId(),
+          workerInfo.registrationId),
         classOf[PbWorkerLostResponse])
     } catch {
       case e: Throwable =>
@@ -1085,7 +1277,6 @@ private[celeborn] class Worker(
           s"Fail report to master, need wait PartitionLocation auto release: \n$partitionLocationInfo",
           e)
     }
-    shutdown.set(true)
     workerStatusManager.transitionState(State.Exit)
   }
 

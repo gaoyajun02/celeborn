@@ -18,12 +18,23 @@
 package org.apache.celeborn.service.deploy.master.clustermeta;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.io.File;
+import java.nio.file.Files;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.After;
@@ -36,13 +47,17 @@ import org.apache.celeborn.common.client.MasterClient;
 import org.apache.celeborn.common.identity.UserIdentifier;
 import org.apache.celeborn.common.meta.ApplicationMeta;
 import org.apache.celeborn.common.meta.DiskInfo;
+import org.apache.celeborn.common.meta.DiskStatus;
 import org.apache.celeborn.common.meta.WorkerInfo;
 import org.apache.celeborn.common.meta.WorkerStatus;
+import org.apache.celeborn.common.metrics.source.NamedGauge;
+import org.apache.celeborn.common.network.CelebornRackResolver;
 import org.apache.celeborn.common.quota.ResourceConsumption;
 import org.apache.celeborn.common.rpc.RpcEndpointAddress;
 import org.apache.celeborn.common.rpc.RpcEndpointRef;
 import org.apache.celeborn.common.rpc.RpcEnv;
 import org.apache.celeborn.common.rpc.netty.NettyRpcEndpointRef;
+import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource;
 
 public class DefaultMetaSystemSuiteJ {
 
@@ -61,6 +76,7 @@ public class DefaultMetaSystemSuiteJ {
   private static final int REPLICATEPORT1 = 1114;
   private static final int INTERNALPORT1 = 1115;
   private static final String NETWORK_LOCATION1 = "networkLocation1";
+  private static final String REGISTRATION_ID1 = "registration-1";
   private static final Map<String, DiskInfo> disks1 = new HashMap<>();
   private static final Map<UserIdentifier, ResourceConsumption> userResourceConsumption1 =
       new HashMap<>();
@@ -72,6 +88,7 @@ public class DefaultMetaSystemSuiteJ {
   private static final int REPLICATEPORT2 = 2114;
   private static final int INTERNALPORT2 = 2115;
   private static final String NETWORK_LOCATION2 = "networkLocation2";
+  private static final String REGISTRATION_ID2 = "registration-2";
   private static final Map<String, DiskInfo> disks2 = new HashMap<>();
   private static final Map<UserIdentifier, ResourceConsumption> userResourceConsumption2 =
       new HashMap<>();
@@ -83,6 +100,7 @@ public class DefaultMetaSystemSuiteJ {
   private static final int REPLICATEPORT3 = 3114;
   private static final int INTERNALPORT3 = 3115;
   private static final String NETWORK_LOCATION3 = "networkLocation3";
+  private static final String REGISTRATION_ID3 = "registration-3";
   private static final String POLICY1 = "ShufflePartitionsFallbackPolicy";
   private static final String POLICY2 = "QuotaFallbackPolicy";
   private static final Map<String, DiskInfo> disks3 = new HashMap<>();
@@ -135,6 +153,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -146,6 +165,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -157,6 +177,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     assertEquals(3, statusSystem.workersMap.size());
@@ -196,6 +217,7 @@ public class DefaultMetaSystemSuiteJ {
         workerInfo1.networkLocation(),
         workerInfo1.diskInfos(),
         workerInfo1.userResourceConsumption(),
+        workerInfo1.registrationId(),
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         workerInfo2.host(),
@@ -207,6 +229,7 @@ public class DefaultMetaSystemSuiteJ {
         workerInfo2.networkLocation(),
         workerInfo2.diskInfos(),
         workerInfo2.userResourceConsumption(),
+        workerInfo2.registrationId(),
         getNewReqeustId());
 
     statusSystem.handleWorkerExclude(
@@ -232,6 +255,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -243,6 +267,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -254,10 +279,17 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     statusSystem.handleWorkerLost(
-        HOSTNAME1, RPCPORT1, PUSHPORT1, FETCHPORT1, REPLICATEPORT1, getNewReqeustId());
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        REGISTRATION_ID1,
+        getNewReqeustId());
     assertEquals(2, statusSystem.workersMap.size());
     assertEquals(2, statusSystem.availableWorkers.size());
   }
@@ -278,6 +310,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -289,6 +322,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -300,6 +334,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     WorkerInfo workerInfo1 =
@@ -358,6 +393,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -369,6 +405,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -380,6 +417,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     assertEquals(3, statusSystem.workersMap.size());
@@ -424,6 +462,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -435,6 +474,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -446,6 +486,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     WorkerInfo workerInfo1 =
@@ -498,6 +539,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -509,6 +551,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -520,6 +563,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     WorkerInfo workerInfo1 =
@@ -570,6 +614,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -581,6 +626,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -592,6 +638,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     WorkerInfo workerInfo1 =
@@ -644,12 +691,34 @@ public class DefaultMetaSystemSuiteJ {
   public void testHandleAppHeartbeat() {
     Long dummy = 1235L;
     statusSystem.handleAppHeartbeat(
-        APPID1, 1, 1, 1, 1, new HashMap<>(), new HashMap<>(), dummy, getNewReqeustId());
+        APPID1,
+        1,
+        1,
+        1,
+        1,
+        new HashMap<>(),
+        new HashMap<>(),
+        dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
+        getNewReqeustId());
     assertEquals(dummy, statusSystem.appHeartbeatTime.get(APPID1));
 
     String appId2 = "app02";
     statusSystem.handleAppHeartbeat(
-        appId2, 1, 1, 2, 2, new HashMap<>(), new HashMap<>(), dummy, getNewReqeustId());
+        appId2,
+        1,
+        1,
+        2,
+        2,
+        new HashMap<>(),
+        new HashMap<>(),
+        dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
+        getNewReqeustId());
     assertEquals(dummy, statusSystem.appHeartbeatTime.get(appId2));
 
     assertEquals(2, statusSystem.appHeartbeatTime.size());
@@ -667,6 +736,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION1,
         new HashMap<>(),
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -678,6 +748,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION2,
         new HashMap<>(),
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -689,6 +760,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION3,
         new HashMap<>(),
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     statusSystem.handleWorkerHeartbeat(
@@ -702,6 +774,7 @@ public class DefaultMetaSystemSuiteJ {
         1,
         false,
         workerStatus,
+        REGISTRATION_ID1,
         getNewReqeustId());
 
     assertEquals(1, statusSystem.excludedWorkers.size());
@@ -718,6 +791,7 @@ public class DefaultMetaSystemSuiteJ {
         1,
         false,
         workerStatus,
+        REGISTRATION_ID2,
         getNewReqeustId());
 
     assertEquals(2, statusSystem.excludedWorkers.size());
@@ -734,6 +808,7 @@ public class DefaultMetaSystemSuiteJ {
         1,
         false,
         workerStatus,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     assertEquals(2, statusSystem.excludedWorkers.size());
@@ -750,10 +825,177 @@ public class DefaultMetaSystemSuiteJ {
         1,
         true,
         workerStatus,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     assertEquals(3, statusSystem.excludedWorkers.size());
     assertEquals(0, statusSystem.availableWorkers.size());
+  }
+
+  @Test
+  public void testWorkerWithUnhealthyDisksStaysExcluded() {
+    statusSystem.handleRegisterWorker(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        INTERNALPORT1,
+        NETWORK_LOCATION1,
+        disks1,
+        userResourceConsumption1,
+        REGISTRATION_ID1,
+        getNewReqeustId());
+    assertTrue(statusSystem.excludedWorkers.isEmpty());
+    assertEquals(1, statusSystem.availableWorkers.size());
+
+    // The disk fails, but the worker still reports the usable space it saw before the failure,
+    // so the worker still has available slots on the master side.
+    Map<String, DiskInfo> unhealthyDisks = new HashMap<>();
+    unhealthyDisks.put(
+        "disk1",
+        new DiskInfo("disk1", 64 * 1024 * 1024 * 1024L, 100, 100, 0)
+            .setStatus(DiskStatus.CRITICAL_ERROR));
+
+    // The worker must stay excluded on every heartbeat while its disks are unhealthy.
+    for (int i = 0; i < 4; i++) {
+      statusSystem.handleWorkerHeartbeat(
+          HOSTNAME1,
+          RPCPORT1,
+          PUSHPORT1,
+          FETCHPORT1,
+          REPLICATEPORT1,
+          unhealthyDisks,
+          userResourceConsumption1,
+          i + 1,
+          false,
+          workerStatus,
+          REGISTRATION_ID1,
+          getNewReqeustId());
+      assertEquals(1, statusSystem.excludedWorkers.size());
+      assertEquals(0, statusSystem.availableWorkers.size());
+    }
+
+    // The worker is removed from excluded workers once it reports a healthy disk again.
+    statusSystem.handleWorkerHeartbeat(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        disks1,
+        userResourceConsumption1,
+        5,
+        false,
+        workerStatus,
+        REGISTRATION_ID1,
+        getNewReqeustId());
+    assertTrue(statusSystem.excludedWorkers.isEmpty());
+    assertEquals(1, statusSystem.availableWorkers.size());
+  }
+
+  @Test
+  public void testAutoReleaseRecoveredWorkerWithHighWorkload() {
+    conf.set(CelebornConf.MASTER_AUTO_RELEASE_HIGH_WORKLOAD_WORKER_ENABLED(), true);
+    conf.set(CelebornConf.MASTER_AUTO_RELEASE_HIGH_WORKLOAD_WORKER_RATIO_THRESHOLD(), 0.5);
+    statusSystem = new SingleMasterMetaManager(mockRpcEnv, conf);
+
+    statusSystem.handleRegisterWorker(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        INTERNALPORT1,
+        NETWORK_LOCATION1,
+        disks1,
+        userResourceConsumption1,
+        REGISTRATION_ID1,
+        getNewReqeustId());
+    statusSystem.handleRegisterWorker(
+        HOSTNAME2,
+        RPCPORT2,
+        PUSHPORT2,
+        FETCHPORT2,
+        REPLICATEPORT2,
+        INTERNALPORT2,
+        NETWORK_LOCATION2,
+        disks2,
+        userResourceConsumption2,
+        REGISTRATION_ID2,
+        getNewReqeustId());
+    statusSystem.handleRegisterWorker(
+        HOSTNAME3,
+        RPCPORT3,
+        PUSHPORT3,
+        FETCHPORT3,
+        REPLICATEPORT3,
+        INTERNALPORT3,
+        NETWORK_LOCATION3,
+        disks3,
+        userResourceConsumption3,
+        REGISTRATION_ID3,
+        getNewReqeustId());
+
+    // worker2 has no disks, so it is excluded and never released.
+    statusSystem.handleWorkerHeartbeat(
+        HOSTNAME2,
+        RPCPORT2,
+        PUSHPORT2,
+        FETCHPORT2,
+        REPLICATEPORT2,
+        new HashMap<>(),
+        userResourceConsumption2,
+        1,
+        false,
+        workerStatus,
+        REGISTRATION_ID2,
+        getNewReqeustId());
+    assertEquals(1, statusSystem.excludedWorkers.size());
+    assertEquals(2, statusSystem.availableWorkers.size());
+
+    // The disk of worker1 fails, while it still reports the usable space seen before the failure.
+    Map<String, DiskInfo> unhealthyDisks = new HashMap<>();
+    unhealthyDisks.put(
+        "disk1",
+        new DiskInfo("disk1", 64 * 1024 * 1024 * 1024L, 100, 100, 0)
+            .setStatus(DiskStatus.CRITICAL_ERROR));
+    for (int i = 0; i < 2; i++) {
+      statusSystem.handleWorkerHeartbeat(
+          HOSTNAME1,
+          RPCPORT1,
+          PUSHPORT1,
+          FETCHPORT1,
+          REPLICATEPORT1,
+          unhealthyDisks,
+          userResourceConsumption1,
+          i + 1,
+          false,
+          workerStatus,
+          REGISTRATION_ID1,
+          getNewReqeustId());
+      assertEquals(2, statusSystem.excludedWorkers.size());
+      assertEquals(1, statusSystem.availableWorkers.size());
+    }
+
+    // The disk of worker1 recovers but worker1 reports high workload. Since too many workers are
+    // excluded, worker1 should be released based on its current disk status.
+    statusSystem.handleWorkerHeartbeat(
+        HOSTNAME1,
+        RPCPORT1,
+        PUSHPORT1,
+        FETCHPORT1,
+        REPLICATEPORT1,
+        disks1,
+        userResourceConsumption1,
+        3,
+        true,
+        workerStatus,
+        REGISTRATION_ID1,
+        getNewReqeustId());
+    assertEquals(1, statusSystem.excludedWorkers.size());
+    assertFalse(statusSystem.excludedWorkers.stream().anyMatch(w -> w.host().equals(HOSTNAME1)));
+    assertEquals(2, statusSystem.availableWorkers.size());
   }
 
   @Test
@@ -772,6 +1014,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -783,6 +1026,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -794,6 +1038,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     // worker2 and work3 are unhealthy
@@ -808,6 +1053,7 @@ public class DefaultMetaSystemSuiteJ {
         1,
         false,
         workerStatus,
+        REGISTRATION_ID2,
         getNewReqeustId());
     assertEquals(1, statusSystem.excludedWorkers.size());
     assertEquals(2, statusSystem.availableWorkers.size());
@@ -822,6 +1068,7 @@ public class DefaultMetaSystemSuiteJ {
         1,
         false,
         workerStatus,
+        REGISTRATION_ID3,
         getNewReqeustId());
     assertEquals(2, statusSystem.excludedWorkers.size());
     assertEquals(1, statusSystem.availableWorkers.size());
@@ -838,6 +1085,7 @@ public class DefaultMetaSystemSuiteJ {
         1,
         false,
         workerStatus,
+        REGISTRATION_ID2,
         getNewReqeustId());
     assertEquals(1, statusSystem.excludedWorkers.size());
     assertEquals(2, statusSystem.availableWorkers.size());
@@ -852,6 +1100,7 @@ public class DefaultMetaSystemSuiteJ {
         1,
         false,
         workerStatus,
+        REGISTRATION_ID3,
         getNewReqeustId());
     assertEquals(0, statusSystem.excludedWorkers.size());
     assertEquals(3, statusSystem.availableWorkers.size());
@@ -866,6 +1115,7 @@ public class DefaultMetaSystemSuiteJ {
         1,
         true,
         workerStatus,
+        REGISTRATION_ID2,
         getNewReqeustId());
     assertEquals(1, statusSystem.excludedWorkers.size());
     assertEquals(2, statusSystem.availableWorkers.size());
@@ -880,6 +1130,7 @@ public class DefaultMetaSystemSuiteJ {
         1,
         true,
         workerStatus,
+        REGISTRATION_ID3,
         getNewReqeustId());
     // release 2 workers with high workload
     assertEquals(0, statusSystem.excludedWorkers.size());
@@ -897,6 +1148,7 @@ public class DefaultMetaSystemSuiteJ {
         1,
         true,
         workerStatus,
+        REGISTRATION_ID2,
         getNewReqeustId());
     assertEquals(1, statusSystem.excludedWorkers.size());
     assertEquals(2, statusSystem.availableWorkers.size());
@@ -911,6 +1163,7 @@ public class DefaultMetaSystemSuiteJ {
         1,
         false,
         workerStatus,
+        REGISTRATION_ID3,
         getNewReqeustId());
     // release worker2
     assertEquals(1, statusSystem.excludedWorkers.size());
@@ -927,6 +1180,7 @@ public class DefaultMetaSystemSuiteJ {
         1,
         true,
         workerStatus,
+        REGISTRATION_ID2,
         getNewReqeustId());
     assertEquals(2, statusSystem.excludedWorkers.size());
     assertEquals(1, statusSystem.availableWorkers.size());
@@ -944,6 +1198,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -955,6 +1210,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -966,6 +1222,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
 
     List<WorkerInfo> failedWorkers = new ArrayList<>();
@@ -997,28 +1254,94 @@ public class DefaultMetaSystemSuiteJ {
 
     Long dummy = 1235L;
     statusSystem.handleAppHeartbeat(
-        APPID1, 10000000000l, 1, 1, 1, new HashMap<>(), new HashMap<>(), dummy, getNewReqeustId());
+        APPID1,
+        10000000000l,
+        1,
+        1,
+        1,
+        new HashMap<>(),
+        new HashMap<>(),
+        dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
+        getNewReqeustId());
     String appId2 = "app02";
     statusSystem.handleAppHeartbeat(
-        appId2, 1, 1, 2, 2, new HashMap<>(), new HashMap<>(), dummy, getNewReqeustId());
+        appId2,
+        1,
+        1,
+        2,
+        2,
+        new HashMap<>(),
+        new HashMap<>(),
+        dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
+        getNewReqeustId());
 
     // Max size
     statusSystem.handleUpdatePartitionSize();
     Assert.assertEquals(statusSystem.estimatedPartitionSize, conf.maxPartitionSizeToEstimate());
 
     statusSystem.handleAppHeartbeat(
-        APPID1, 1000000000l, 1, 1, 1, new HashMap<>(), new HashMap<>(), dummy, getNewReqeustId());
+        APPID1,
+        1000000000l,
+        1,
+        1,
+        1,
+        new HashMap<>(),
+        new HashMap<>(),
+        dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
+        getNewReqeustId());
     statusSystem.handleAppHeartbeat(
-        appId2, 1, 1, 2, 2, new HashMap<>(), new HashMap<>(), dummy, getNewReqeustId());
+        appId2,
+        1,
+        1,
+        2,
+        2,
+        new HashMap<>(),
+        new HashMap<>(),
+        dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
+        getNewReqeustId());
 
     // Size between minEstimateSize -> maxEstimateSize
     statusSystem.handleUpdatePartitionSize();
     Assert.assertEquals(500000000, statusSystem.estimatedPartitionSize);
 
     statusSystem.handleAppHeartbeat(
-        APPID1, 1000l, 1, 1, 1, new HashMap<>(), new HashMap<>(), dummy, getNewReqeustId());
+        APPID1,
+        1000l,
+        1,
+        1,
+        1,
+        new HashMap<>(),
+        new HashMap<>(),
+        dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
+        getNewReqeustId());
     statusSystem.handleAppHeartbeat(
-        appId2, 1000l, 1, 2, 2, new HashMap<>(), new HashMap<>(), dummy, getNewReqeustId());
+        appId2,
+        1000l,
+        1,
+        2,
+        2,
+        new HashMap<>(),
+        new HashMap<>(),
+        dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
+        getNewReqeustId());
 
     // Min size
     statusSystem.handleUpdatePartitionSize();
@@ -1050,6 +1373,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION1,
         disks1,
         userResourceConsumption1,
+        REGISTRATION_ID1,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME2,
@@ -1061,6 +1385,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION2,
         disks2,
         userResourceConsumption2,
+        REGISTRATION_ID2,
         getNewReqeustId());
     statusSystem.handleRegisterWorker(
         HOSTNAME3,
@@ -1072,6 +1397,7 @@ public class DefaultMetaSystemSuiteJ {
         NETWORK_LOCATION3,
         disks3,
         userResourceConsumption3,
+        REGISTRATION_ID3,
         getNewReqeustId());
     List<WorkerInfo> workers = new ArrayList<>();
     workers.add(
@@ -1111,6 +1437,9 @@ public class DefaultMetaSystemSuiteJ {
         shuffleFallbackCounts,
         applicationFallbackCounts,
         dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
         getNewReqeustId());
     shuffleFallbackCounts.put(POLICY1, 1L);
     shuffleFallbackCounts.put(POLICY2, 2L);
@@ -1125,6 +1454,9 @@ public class DefaultMetaSystemSuiteJ {
         shuffleFallbackCounts,
         applicationFallbackCounts,
         dummy,
+        Collections.emptyMap(),
+        new HashMap<>(),
+        Collections.emptyMap(),
         getNewReqeustId());
 
     assertEquals(5, statusSystem.shuffleTotalCount.longValue());
@@ -1146,5 +1478,204 @@ public class DefaultMetaSystemSuiteJ {
 
     assertEquals(statusSystem.applicationInfos.get(appId).userIdentifier(), userIdentifier);
     assertEquals(statusSystem.applicationInfos.get(appId).extraInfo(), extraInfo);
+  }
+
+  private static final String CLIENT_GAUGE = "ClientActiveShuffleCount";
+  private static final Map<String, String> CLIENT_LABELS =
+      Collections.singletonMap("team", "data-eng");
+
+  private static CelebornConf clientMetricsConf() {
+    CelebornConf metricsConf = new CelebornConf();
+    metricsConf.set(CelebornConf.MASTER_CLIENT_METRICS_ENABLED().key(), "true");
+    return metricsConf;
+  }
+
+  private AbstractMetaManager statusSystemWithMetrics(ApplicationMetricsSource source) {
+    return new SingleMasterMetaManager(mockRpcEnv, conf, new CelebornRackResolver(conf), source);
+  }
+
+  private void heartbeatWithGauge(AbstractMetaManager system, String appId, long value) {
+    system.handleAppHeartbeat(
+        appId,
+        1,
+        1,
+        1,
+        1,
+        new HashMap<>(),
+        new HashMap<>(),
+        System.currentTimeMillis(),
+        Collections.singletonMap(CLIENT_GAUGE, value),
+        new HashMap<>(),
+        CLIENT_LABELS,
+        getNewReqeustId());
+  }
+
+  /** Sum of the client gauge across apps as exported by the source, or null if not exported. */
+  private static Long exportedGauge(ApplicationMetricsSource source) {
+    // Use one snapshot because application removal can empty the source between reads.
+    scala.collection.immutable.List<NamedGauge<?>> gauges = source.gauges();
+    if (gauges.isEmpty()) {
+      return null;
+    }
+    return ((Number) gauges.head().gauge().getValue()).longValue();
+  }
+
+  /** A metrics source that fails on every call, to exercise the apply-path guardrails. */
+  private static class FailingMetricsSource extends ApplicationMetricsSource {
+    FailingMetricsSource(CelebornConf conf) {
+      super(conf);
+    }
+
+    @Override
+    public void updateApplicationMetrics(
+        String appId,
+        Map<String, String> metricLabels,
+        Map<String, Long> gauges,
+        Map<String, Long> counters) {
+      throw new IllegalArgumentException("injected update failure");
+    }
+
+    @Override
+    public void removeApplicationMetrics(String appId) {
+      throw new IllegalStateException("injected remove failure");
+    }
+
+    @Override
+    public void clearApplicationMetrics() {
+      throw new IllegalStateException("injected clear failure");
+    }
+  }
+
+  @Test
+  public void testDefaultConstructorCreatesApplicationMetricsSource() {
+    AbstractMetaManager system = new SingleMasterMetaManager(mockRpcEnv, clientMetricsConf());
+    ApplicationMetricsSource source = system.applicationMetricsSource();
+    try {
+      assertNotNull(source);
+      assertNull(exportedGauge(source));
+
+      heartbeatWithGauge(system, APPID1, 7);
+      assertEquals(Long.valueOf(7), exportedGauge(source));
+
+      system.handleAppLost(APPID1, getNewReqeustId());
+      assertNull(exportedGauge(source));
+    } finally {
+      source.destroy();
+    }
+  }
+
+  @Test
+  public void testInjectedApplicationMetricsSourceIsExposed() {
+    ApplicationMetricsSource source = new ApplicationMetricsSource(clientMetricsConf());
+    try {
+      assertSame(source, statusSystemWithMetrics(source).applicationMetricsSource());
+    } finally {
+      source.destroy();
+    }
+  }
+
+  @Test
+  public void testClientMetricsFailureDoesNotFailMetaUpdates() throws Exception {
+    FailingMetricsSource source = new FailingMetricsSource(clientMetricsConf());
+    File snapshot = Files.createTempFile("celeborn-meta", ".snapshot").toFile();
+    try {
+      statusSystem = statusSystemWithMetrics(source);
+
+      // In HA mode these run inside the Ratis apply, where an exception terminates the master.
+      heartbeatWithGauge(statusSystem, APPID1, 7);
+      assertTrue(statusSystem.appHeartbeatTime.containsKey(APPID1));
+
+      statusSystem.writeMetaInfoToFile(snapshot);
+      statusSystem.restoreMetaFromFile(snapshot);
+      assertTrue(statusSystem.appHeartbeatTime.containsKey(APPID1));
+
+      statusSystem.handleAppLost(APPID1, getNewReqeustId());
+      Assert.assertFalse(statusSystem.appHeartbeatTime.containsKey(APPID1));
+    } finally {
+      source.destroy();
+      snapshot.delete();
+    }
+  }
+
+  @Test
+  public void testRestoreMetaFromSnapshotClearsClientMetrics() throws Exception {
+    ApplicationMetricsSource source = new ApplicationMetricsSource(clientMetricsConf());
+    File snapshot = Files.createTempFile("celeborn-meta", ".snapshot").toFile();
+    String appId2 = "app02";
+    String appId3 = "app03";
+    try {
+      // The snapshot only knows appId2: APPID1's AppLost is covered by it, so a master
+      // installing it never applies that AppLost.
+      SingleMasterMetaManager snapshotSource = new SingleMasterMetaManager(mockRpcEnv, conf);
+      heartbeatWithGauge(snapshotSource, appId2, 1);
+      snapshotSource.writeMetaInfoToFile(snapshot);
+
+      statusSystem = statusSystemWithMetrics(source);
+      heartbeatWithGauge(statusSystem, APPID1, 7);
+      heartbeatWithGauge(statusSystem, appId3, 2);
+      statusSystem.handleAppLost(appId3, getNewReqeustId());
+      assertEquals(Long.valueOf(7), exportedGauge(source));
+
+      statusSystem.restoreMetaFromFile(snapshot);
+
+      // Nothing from before the install survives, including APPID1 which would otherwise never
+      // be removed.
+      Assert.assertNull(exportedGauge(source));
+      Assert.assertFalse(statusSystem.appHeartbeatTime.containsKey(APPID1));
+
+      // Live apps repopulate on their next heartbeat; an app lost before the install stays
+      // ignored.
+      heartbeatWithGauge(statusSystem, appId2, 5);
+      heartbeatWithGauge(statusSystem, appId3, 9);
+      assertEquals(Long.valueOf(5), exportedGauge(source));
+    } finally {
+      source.destroy();
+      snapshot.delete();
+    }
+  }
+
+  @Test
+  public void testConcurrentHeartbeatsAndAppLostLeaveNoClientMetrics() throws Exception {
+    // Single-master mode applies heartbeats on RPC threads and AppLost on another thread, so
+    // unlike HA they are not serialized. Heartbeats still in flight when the app is lost must
+    // not leave a series behind.
+    ApplicationMetricsSource source = new ApplicationMetricsSource(clientMetricsConf());
+    int heartbeatThreads = 4;
+    ExecutorService pool = Executors.newFixedThreadPool(heartbeatThreads + 1);
+    try {
+      statusSystem = statusSystemWithMetrics(source);
+      for (int round = 0; round < 200; round++) {
+        String appId = "race-app-" + round;
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<?>> futures = new ArrayList<>();
+        for (int t = 0; t < heartbeatThreads; t++) {
+          long value = t + 1;
+          futures.add(
+              pool.submit(
+                  () -> {
+                    start.await();
+                    for (int i = 0; i < 20; i++) {
+                      heartbeatWithGauge(statusSystem, appId, value);
+                    }
+                    return null;
+                  }));
+        }
+        futures.add(
+            pool.submit(
+                () -> {
+                  start.await();
+                  statusSystem.handleAppLost(appId, getNewReqeustId());
+                  return null;
+                }));
+        start.countDown();
+        for (Future<?> future : futures) {
+          future.get(30, TimeUnit.SECONDS);
+        }
+        Assert.assertNull("series leaked for " + appId, exportedGauge(source));
+      }
+    } finally {
+      pool.shutdownNow();
+      source.destroy();
+    }
   }
 }

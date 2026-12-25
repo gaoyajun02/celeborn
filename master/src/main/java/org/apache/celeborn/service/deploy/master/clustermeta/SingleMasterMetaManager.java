@@ -32,6 +32,7 @@ import org.apache.celeborn.common.meta.WorkerStatus;
 import org.apache.celeborn.common.network.CelebornRackResolver;
 import org.apache.celeborn.common.quota.ResourceConsumption;
 import org.apache.celeborn.common.rpc.RpcEnv;
+import org.apache.celeborn.service.deploy.master.ApplicationMetricsSource;
 
 public class SingleMasterMetaManager extends AbstractMetaManager {
   private static final Logger LOG = LoggerFactory.getLogger(SingleMasterMetaManager.class);
@@ -42,6 +43,15 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
 
   public SingleMasterMetaManager(
       RpcEnv rpcEnv, CelebornConf conf, CelebornRackResolver rackResolver) {
+    this(rpcEnv, conf, rackResolver, new ApplicationMetricsSource(conf));
+  }
+
+  public SingleMasterMetaManager(
+      RpcEnv rpcEnv,
+      CelebornConf conf,
+      CelebornRackResolver rackResolver,
+      ApplicationMetricsSource applicationMetricsSource) {
+    super(applicationMetricsSource);
     this.rpcEnv = rpcEnv;
     this.conf = conf;
     this.initialEstimatedPartitionSize = conf.initialEstimatedPartitionSize();
@@ -92,6 +102,9 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
       Map<String, Long> shuffleFallbackCounts,
       Map<String, Long> applicationFallbackCounts,
       long time,
+      Map<String, Long> clientGauges,
+      Map<String, Long> clientCounters,
+      Map<String, String> clientMetricLabels,
       String requestId) {
     updateAppHeartbeatMeta(
         appId,
@@ -101,7 +114,10 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
         shuffleCount,
         applicationCount,
         shuffleFallbackCounts,
-        applicationFallbackCounts);
+        applicationFallbackCounts,
+        clientGauges,
+        clientCounters,
+        clientMetricLabels);
   }
 
   @Override
@@ -122,8 +138,14 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
 
   @Override
   public void handleWorkerLost(
-      String host, int rpcPort, int pushPort, int fetchPort, int replicatePort, String requestId) {
-    updateWorkerLostMeta(host, rpcPort, pushPort, fetchPort, replicatePort);
+      String host,
+      int rpcPort,
+      int pushPort,
+      int fetchPort,
+      int replicatePort,
+      String registrationId,
+      String requestId) {
+    updateWorkerLostMeta(host, rpcPort, pushPort, fetchPort, replicatePort, registrationId);
   }
 
   @Override
@@ -144,11 +166,28 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
       long time,
       boolean highWorkload,
       WorkerStatus workerStatus,
+      String registrationId,
       String requestId) {
     updateWorkerHeartbeatMeta(
-        host, rpcPort, pushPort, fetchPort, replicatePort, disks, time, workerStatus, highWorkload);
+        host,
+        rpcPort,
+        pushPort,
+        fetchPort,
+        replicatePort,
+        disks,
+        time,
+        workerStatus,
+        highWorkload,
+        registrationId);
     updateWorkerResourceConsumptions(
-        host, rpcPort, pushPort, fetchPort, replicatePort, userResourceConsumption);
+        host,
+        rpcPort,
+        pushPort,
+        fetchPort,
+        replicatePort,
+        userResourceConsumption,
+        registrationId,
+        false);
   }
 
   @Override
@@ -162,11 +201,27 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
       String networkLocation,
       Map<String, DiskInfo> disks,
       Map<UserIdentifier, ResourceConsumption> userResourceConsumption,
+      String registrationId,
       String requestId) {
     updateRegisterWorkerMeta(
-        host, rpcPort, pushPort, fetchPort, replicatePort, internalPort, networkLocation, disks);
+        host,
+        rpcPort,
+        pushPort,
+        fetchPort,
+        replicatePort,
+        internalPort,
+        networkLocation,
+        disks,
+        registrationId);
     updateWorkerResourceConsumptions(
-        host, rpcPort, pushPort, fetchPort, replicatePort, userResourceConsumption);
+        host,
+        rpcPort,
+        pushPort,
+        fetchPort,
+        replicatePort,
+        userResourceConsumption,
+        registrationId,
+        true);
   }
 
   @Override
@@ -187,7 +242,10 @@ public class SingleMasterMetaManager extends AbstractMetaManager {
 
   @Override
   public void handleApplicationMeta(ApplicationMeta applicationMeta) {
-    updateApplicationMeta(applicationMeta);
+    if (!updateApplicationMeta(applicationMeta)) {
+      throw new IllegalStateException(
+          "Application is already registered " + applicationMeta.appId());
+    }
   }
 
   @Override

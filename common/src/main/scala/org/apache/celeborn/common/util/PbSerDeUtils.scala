@@ -27,6 +27,7 @@ import com.google.protobuf.InvalidProtocolBufferException
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.meta.{ApplicationInfo, ApplicationMeta, DeviceInfo, DiskFileInfo, DiskInfo, MapFileMeta, ReduceFileMeta, WorkerEventInfo, WorkerInfo, WorkerStatus}
 import org.apache.celeborn.common.meta.MapFileMeta.SegmentIndex
+import org.apache.celeborn.common.metrics.WorkerStats
 import org.apache.celeborn.common.protocol._
 import org.apache.celeborn.common.protocol.PartitionLocation.Mode
 import org.apache.celeborn.common.protocol.message.ControlMessages.WorkerResource
@@ -104,12 +105,16 @@ object PbSerDeUtils {
       case PartitionType.REDUCE =>
         new ReduceFileMeta(pbFileInfo.getChunkOffsetsList)
       case PartitionType.MAP =>
+        // Protobuf cannot tell an empty field from an unset one; restore both as null, which
+        // is what MapFileMeta#hasPartitionSegmentIds reads as "no segments recorded".
         val fileMeta = new MapFileMeta(
           pbFileInfo.getBufferSize,
           pbFileInfo.getNumSubpartitions,
           pbFileInfo.getIsSegmentGranularityVisible,
-          pbFileInfo.getPartitionWritingSegmentMap,
-          fromPbSegmentIndexList(pbFileInfo.getSegmentIndexList))
+          if (pbFileInfo.getPartitionWritingSegmentCount == 0) null
+          else pbFileInfo.getPartitionWritingSegmentMap,
+          if (pbFileInfo.getSegmentIndexCount == 0) null
+          else fromPbSegmentIndexList(pbFileInfo.getSegmentIndexList))
         // writer always closed as this is committed file info.
         fileMeta.setIsWriterClosed(true)
         fileMeta
@@ -161,9 +166,14 @@ object PbSerDeUtils {
       builder.setBufferSize(mapFileMeta.getBufferSize)
       builder.setNumSubpartitions(mapFileMeta.getNumSubpartitions)
       builder.setIsSegmentGranularityVisible(mapFileMeta.isSegmentGranularityVisible)
-      builder.putAllPartitionWritingSegment(mapFileMeta.getSubPartitionWritingSegmentId)
-      builder.addAllSegmentIndex(
-        mapFileMeta.getSubPartitionSegmentIndexes.asScala.map(toPbSegmentIndex).asJava)
+      // Both are created lazily on the first segment: null without segment granularity.
+      if (mapFileMeta.getSubPartitionWritingSegmentId != null) {
+        builder.putAllPartitionWritingSegment(mapFileMeta.getSubPartitionWritingSegmentId)
+      }
+      if (mapFileMeta.getSubPartitionSegmentIndexes != null) {
+        builder.addAllSegmentIndex(
+          mapFileMeta.getSubPartitionSegmentIndexes.asScala.map(toPbSegmentIndex).asJava)
+      }
     } else {
       val reduceFileMeta = fileInfo.getFileMeta.asInstanceOf[ReduceFileMeta]
       builder.setPartitionType(PartitionType.REDUCE.getValue)
@@ -224,7 +234,11 @@ object PbSerDeUtils {
     pbResourceConsumption.getDiskFileCount,
     pbResourceConsumption.getHdfsBytesWritten,
     pbResourceConsumption.getHdfsFileCount,
-    fromPbSubResourceConsumptions(pbResourceConsumption.getSubResourceConsumptionsMap))
+    fromPbSubResourceConsumptions(pbResourceConsumption.getSubResourceConsumptionsMap),
+    pbResourceConsumption.getS3BytesWritten,
+    pbResourceConsumption.getS3FileCount,
+    pbResourceConsumption.getOssBytesWritten,
+    pbResourceConsumption.getOssFileCount)
 
   def toPbResourceConsumption(resourceConsumption: ResourceConsumption): PbResourceConsumption = {
     PbResourceConsumption.newBuilder
@@ -232,6 +246,10 @@ object PbSerDeUtils {
       .setDiskFileCount(resourceConsumption.diskFileCount)
       .setHdfsBytesWritten(resourceConsumption.hdfsBytesWritten)
       .setHdfsFileCount(resourceConsumption.hdfsFileCount)
+      .setS3BytesWritten(resourceConsumption.s3BytesWritten)
+      .setS3FileCount(resourceConsumption.s3FileCount)
+      .setOssBytesWritten(resourceConsumption.ossBytesWritten)
+      .setOssFileCount(resourceConsumption.ossFileCount)
       .putAllSubResourceConsumptions(toPbSubResourceConsumptions(
         resourceConsumption.subResourceConsumptions))
       .build
@@ -290,6 +308,7 @@ object PbSerDeUtils {
     if (masterPersistWorkerNetworkLocation) {
       workerInfo.networkLocation = pbWorkerInfo.getNetworkLocation
     }
+    workerInfo.registrationId = pbWorkerInfo.getRegistrationId
     // If the next interruption notice is not specified in the message, set to max.
     if (pbWorkerInfo.getNextInterruptionNotice == 0) {
       workerInfo.nextInterruptionNotice = Long.MaxValue
@@ -314,6 +333,7 @@ object PbSerDeUtils {
       builder.setNetworkLocation(workerInfo.networkLocation)
     }
     builder.setNextInterruptionNotice(workerInfo.nextInterruptionNotice)
+    builder.setRegistrationId(workerInfo.registrationId)
 
     if (!eliminateUserResourceConsumption) {
       builder.putAllUserResourceConsumption(
@@ -382,7 +402,7 @@ object PbSerDeUtils {
       .setFetchPort(location.getFetchPort)
       .setReplicatePort(location.getReplicatePort)
       .setStorageInfo(StorageInfo.toPb(location.getStorageInfo))
-      .setMapIdBitmap(Utils.roaringBitmapToByteString(location.getMapIdBitMap))
+      .setMapIdBitmap(Utils.roaringBitmapToByteString(location.getMapIdBitMapIfPresent))
     if (location.hasPeer) {
       val peerBuilder = PbPartitionLocation.newBuilder
       if (location.getPeer.getMode eq Mode.PRIMARY) {
@@ -399,7 +419,7 @@ object PbSerDeUtils {
         .setFetchPort(location.getPeer.getFetchPort)
         .setReplicatePort(location.getPeer.getReplicatePort)
         .setStorageInfo(StorageInfo.toPb(location.getPeer.getStorageInfo))
-        .setMapIdBitmap(Utils.roaringBitmapToByteString(location.getMapIdBitMap))
+        .setMapIdBitmap(Utils.roaringBitmapToByteString(location.getPeer.getMapIdBitMapIfPresent))
       builder.setPeer(peerBuilder.build)
     }
     builder.build
@@ -530,14 +550,36 @@ object PbSerDeUtils {
   }
 
   def toPbWorkerStatus(workerStatus: WorkerStatus): PbWorkerStatus = {
-    PbWorkerStatus.newBuilder()
+    toPbWorkerStatus(workerStatus, None)
+  }
+
+  def toPbWorkerStatus(
+      workerStatus: WorkerStatus,
+      workerStats: Option[WorkerStats]): PbWorkerStatus = {
+    val builder = PbWorkerStatus.newBuilder()
       .setState(workerStatus.getState)
       .setStateStartTime(workerStatus.getStateStartTime)
-      .build()
+    workerStats.foreach { stats =>
+      builder.putAllStats(stats.metrics.map { case (name, value) =>
+        name -> Double.box(value)
+      }.asJava)
+    }
+    builder.build()
   }
 
   def fromPbWorkerStatus(pbWorkerStatus: PbWorkerStatus): WorkerStatus = {
     new WorkerStatus(pbWorkerStatus.getState.getNumber, pbWorkerStatus.getStateStartTime)
+  }
+
+  def fromPbWorkerStats(pbWorkerStatus: PbWorkerStatus): Option[WorkerStats] = {
+    if (pbWorkerStatus.getStatsCount == 0) {
+      None
+    } else {
+      Some(WorkerStats(
+        pbWorkerStatus.getStatsMap.asScala.map { case (name, value) =>
+          name -> value.doubleValue()
+        }.toMap))
+    }
   }
 
   def toPbWorkerEventInfo(workerEventInfo: WorkerEventInfo): PbWorkerEventInfo = {
@@ -562,7 +604,7 @@ object PbSerDeUtils {
     pbPackedLocationsBuilder.addEpoches(location.getEpoch)
     pbPackedLocationsBuilder.addWorkerIds(workerIdIndex(location.getWorker.toUniqueId))
     pbPackedLocationsBuilder.addMapIdBitMap(
-      Utils.roaringBitmapToByteString(location.getMapIdBitMap))
+      Utils.roaringBitmapToByteString(location.getMapIdBitMapIfPresent))
     pbPackedLocationsBuilder.addTypes(location.getStorageInfo.getType.getValue)
     pbPackedLocationsBuilder.addMountPoints(
       mountPointsIndex(location.getStorageInfo.getMountPoint))

@@ -21,6 +21,7 @@ import java.io.File
 import java.nio.file.{Files, Paths}
 import java.util
 import java.util.{HashSet => JHashSet}
+import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.JavaConverters._
 
@@ -29,20 +30,25 @@ import org.mockito.{ArgumentCaptor, ArgumentMatchers, MockedConstruction, Mockit
 import org.mockito.MockedConstruction.MockInitializer
 import org.mockito.Mockito.mockConstruction
 import org.mockito.MockitoSugar._
+import org.mockito.invocation.InvocationOnMock
+import org.mockito.stubbing.Answer
 import org.scalatest.BeforeAndAfterEach
+import org.scalatest.concurrent.Eventually
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.time.{Seconds, Span}
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.client.MasterClient
 import org.apache.celeborn.common.identity.UserIdentifier
+import org.apache.celeborn.common.meta.{ReduceFileMeta, WorkerInfo}
 import org.apache.celeborn.common.protocol._
-import org.apache.celeborn.common.protocol.message.ControlMessages.CommitFilesResponse
+import org.apache.celeborn.common.protocol.message.ControlMessages.{CheckForApplicationTimeOut, CommitFilesResponse, HeartbeatFromWorker, HeartbeatFromWorkerResponse, ReportWorkerDecommission, ReportWorkerUnavailable}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.quota.ResourceConsumption
 import org.apache.celeborn.common.rpc.RpcCallContext
-import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils}
+import org.apache.celeborn.common.util.{CelebornExitKind, JavaUtils, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.MiniClusterFeature
-import org.apache.celeborn.service.deploy.worker.storage.PartitionDataWriter
+import org.apache.celeborn.service.deploy.worker.storage.{LocalFileReservation, PartitionDataWriter, StorageManager}
 
 class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFeature {
   private var worker: Worker = _
@@ -59,6 +65,85 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       worker.rpcEnv.shutdown()
       worker.stop(CelebornExitKind.EXIT_IMMEDIATELY)
       worker = null
+    }
+  }
+
+  test("application timeout sends only safe cleanup targets across rolling upgrades") {
+    val (master, workers) = setupMiniClusterWithRandomPorts(workerNum = 1)
+    try {
+      val currentWorker = workers.head
+      val storage = currentWorker.storageManager
+      val user = UserIdentifier("tenant", "user")
+      val waitForCleanup = Eventually.timeout(Span(15, Seconds))
+      val workingDir = Files.createDirectories(storage.healthyLocalWorkingDirs().head.toPath)
+      def pendingFile(key: String): java.nio.file.Path = {
+        val (appId, shuffleId) = Utils.splitShuffleKey(key)
+        val file = workingDir.resolve(util.UUID.randomUUID().toString)
+        val info = new LocalFileReservation(
+          user,
+          false,
+          new ReduceFileMeta(conf.shuffleChunkSize),
+          file.toString,
+          storage.localDisksSnapshot().find(_.dirs.contains(workingDir.toFile)).get,
+          workingDir.toFile,
+          storage.localFileLocks.shuffle(workingDir.toFile, appId, shuffleId))
+        storage.keepUndeletedDiscardedFile(StorageManager.DiscardedFile(key, info))
+        file
+      }
+
+      val legacyId = "legacy:batch"
+      val validId = "valid-app"
+      val legacyKey = Utils.makeShuffleKey(legacyId, 1)
+      val validKey = Utils.makeShuffleKey(validId, 1)
+      val legacyFile = pendingFile(legacyKey)
+      val validFile = pendingFile(validKey)
+      Seq(legacyId, validId).foreach { id =>
+        master.statusSystem.registeredAppAndShuffles.put(
+          id,
+          new JHashSet[Integer](util.Collections.singleton(Int.box(1))))
+        master.statusSystem.appHeartbeatTime.put(id, System.currentTimeMillis())
+      }
+      val info = currentWorker.workerInfo
+      val heartbeat = HeartbeatFromWorker(
+        info.host,
+        info.rpcPort,
+        info.pushPort,
+        info.fetchPort,
+        info.replicatePort,
+        Seq.empty,
+        util.Collections.emptyMap[UserIdentifier, ResourceConsumption](),
+        Set(legacyKey, validKey).asJava,
+        highWorkload = false,
+        workerStatus = currentWorker.workerStatusManager.currentWorkerStatus,
+        registrationId = info.registrationId)
+      assert(master.self.askSync[HeartbeatFromWorkerResponse](heartbeat).expiredShuffleKeys.isEmpty)
+      Seq(legacyId, validId).foreach(id => master.statusSystem.appHeartbeatTime.put(id, 0L))
+      master.self.send(CheckForApplicationTimeOut)
+      Eventually.eventually(waitForCleanup) {
+        assert(!master.statusSystem.registeredAppAndShuffles.containsKey(legacyId))
+        assert(!master.statusSystem.registeredAppAndShuffles.containsKey(validId))
+      }
+      val reply = master.self.askSync[HeartbeatFromWorkerResponse](heartbeat)
+      assert(reply.expiredShuffleKeys.asScala == Set(validKey))
+      currentWorker.handleHeartbeatResponse(reply)
+      Eventually.eventually(waitForCleanup) { assert(!Files.exists(validFile)) }
+      assert(Files.exists(legacyFile))
+
+      // An older Master can include both identifiers in the same reply.
+      val nextFile = pendingFile(validKey)
+      val mixed = new JHashSet[String](Set(legacyKey, validKey).asJava)
+      currentWorker.handleHeartbeatResponse(
+        HeartbeatFromWorkerResponse(mixed, registered = true, registrationId = ""))
+      Eventually.eventually(waitForCleanup) { assert(!Files.exists(nextFile)) }
+      // Local shutdown can also call storage cleanup without a Master reply.
+      storage.cleanupExpiredShuffleKey(mixed, cleanDB = false)
+      assert(Files.exists(legacyFile))
+      val pendingValid = pendingFile(validKey)
+      storage.cleanupExpiredAppDirs(0L)
+      assert(Files.exists(legacyFile))
+      assert(!Files.exists(pendingValid))
+    } finally {
+      shutdownMiniCluster()
     }
   }
 
@@ -130,6 +215,28 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       }
     }
     Assert.assertEquals(1, allWriters.size())
+  }
+
+  test("remove expired unavailable peers") {
+    conf.set(CelebornConf.WORKER_STORAGE_DIRS.key, "/tmp")
+    conf.set(CelebornConf.WORKER_REPLICATE_FAST_FAIL_DURATION.key, "100ms")
+    worker = new Worker(conf, workerArgs)
+    val expiredPeer =
+      new WorkerInfo("expired", 1, 2, 3, 4, -1, new util.HashMap(), null)
+    val activePeer =
+      new WorkerInfo("active", 5, 6, 7, 8, -1, new util.HashMap(), null)
+    val currentTime = System.currentTimeMillis()
+    worker.unavailablePeers.put(expiredPeer, currentTime - 101)
+    worker.unavailablePeers.put(activePeer, currentTime)
+
+    worker.removeExpiredUnavailablePeers(currentTime)
+
+    assert(!worker.unavailablePeers.containsKey(expiredPeer))
+    assert(worker.unavailablePeers.containsKey(activePeer))
+
+    worker.removeExpiredUnavailablePeers(currentTime + 101)
+
+    assert(worker.unavailablePeers.isEmpty)
   }
 
   test("handle top resource consumption") {
@@ -307,6 +414,69 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
     assert(epochCommitMap.get(epoch2).response.status == StatusCode.SUCCESS)
   }
 
+  test("CELEBORN-2447: heartbeat reporting not-registered clears the master-view flag " +
+    "before re-registering") {
+    conf.set(CelebornConf.WORKER_STORAGE_DIRS.key, "/tmp")
+    // Recorded at the moment the re-registration RPC is issued, so the test asserts the
+    // ordering of the flag clear rather than only its final value.
+    val flagWhenReRegistering = new AtomicBoolean(true)
+    val firstAttempt = new AtomicBoolean(true)
+    val mockInitializer = {
+      // Old syntax needed for scala 2.11
+      new MockInitializer[MasterClient] {
+        override def prepare(instance: MasterClient, context: MockedConstruction.Context): Unit = {
+          val answer = new Answer[PbRegisterWorkerResponse] {
+            override def answer(invocation: InvocationOnMock): PbRegisterWorkerResponse = {
+              flagWhenReRegistering.set(worker.registeredInMasterView.get())
+              PbRegisterWorkerResponse.newBuilder().setSuccess(
+                !firstAttempt.getAndSet(false)).build()
+            }
+          }
+          Mockito.doAnswer(answer)
+            .when(instance)
+            .askSync(
+              ArgumentMatchers.any(classOf[PbRegisterWorker]),
+              ArgumentMatchers.eq(classOf[PbRegisterWorkerResponse]))
+        }
+      }
+    }
+    val mockedMasterClient = mockConstruction(classOf[MasterClient], mockInitializer)
+    try {
+      worker = new Worker(conf, workerArgs)
+      worker.workerInfo.registrationId = "old-registration"
+      worker.registered.set(true)
+      assert(worker.registeredInMasterView.get())
+
+      // WorkerEventType.None keeps doTransition a no-op; other events spawn an exit thread.
+      worker.handleHeartbeatResponse(
+        HeartbeatFromWorkerResponse(
+          new JHashSet[String](),
+          registered = false,
+          registrationId = "other"))
+      assert(worker.workerInfo.registrationId == "old-registration")
+      worker.handleHeartbeatResponse(
+        HeartbeatFromWorkerResponse(
+          new JHashSet[String](),
+          registered = false,
+          registrationId = worker.workerInfo.registrationId))
+
+      assert(!flagWhenReRegistering.get(), "master-view flag must be cleared before re-registering")
+      val registration = ArgumentCaptor.forClass(classOf[PbRegisterWorker])
+      verify(mockedMasterClient.constructed().get(0), Mockito.times(2))
+        .askSync(registration.capture(), ArgumentMatchers.eq(classOf[PbRegisterWorkerResponse]))
+      assert(worker.workerInfo.registrationId.nonEmpty && worker.workerInfo.registrationId != "old-registration")
+      registration.getAllValues.asScala.foreach { request =>
+        assert(request.getRegistrationId == worker.workerInfo.registrationId)
+      }
+      // `registered` gates RPC serving and must survive the re-registration.
+      assert(worker.registered.get())
+      // Re-registration succeeded, so readiness is restored.
+      assert(worker.registeredInMasterView.get())
+    } finally {
+      mockedMasterClient.close()
+    }
+  }
+
   test("CELEBORN-2257: Properly reports remote disks on worker registration") {
     val mockInitializer = {
       // Old syntax needed for scala 2.11
@@ -346,6 +516,46 @@ class WorkerSuite extends AnyFunSuite with BeforeAndAfterEach with MiniClusterFe
       case e: Throwable => throw e;
     } finally {
       shutdownMiniCluster()
+      mockedMasterClient.close()
+    }
+  }
+
+  test("every exit path rejects new writes before the blocking master report") {
+    val tmpFile =
+      Files.createTempDirectory(Paths.get("/tmp"), "celeborn" + System.currentTimeMillis())
+    conf.set(CelebornConf.WORKER_STORAGE_DIRS.key, tmpFile.toString)
+    var shutdownWhenReported: Option[Boolean] = None
+    val recordShutdown = new Answer[AnyRef] {
+      override def answer(invocation: InvocationOnMock): AnyRef = {
+        shutdownWhenReported = Some(worker.shutdown.get())
+        null
+      }
+    }
+    val mockInitializer = new MockInitializer[MasterClient] {
+      override def prepare(instance: MasterClient, context: MockedConstruction.Context): Unit = {
+        Mockito.doAnswer(recordShutdown).when(instance).askSync(
+          ArgumentMatchers.any(classOf[ReportWorkerDecommission]),
+          ArgumentMatchers.any[Class[AnyRef]]())
+        Mockito.doAnswer(recordShutdown).when(instance).askSync(
+          ArgumentMatchers.any(classOf[ReportWorkerUnavailable]),
+          ArgumentMatchers.any[Class[AnyRef]]())
+        Mockito.doAnswer(recordShutdown).when(instance).askSync(
+          ArgumentMatchers.any(classOf[PbWorkerLost]),
+          ArgumentMatchers.any[Class[AnyRef]]())
+      }
+    }
+    val mockedMasterClient = mockConstruction(classOf[MasterClient], mockInitializer)
+    try {
+      Seq[Worker => Unit](_.decommissionWorker(), _.shutdownGracefully(), _.exitImmediately())
+        .foreach { exitPath =>
+          afterEach()
+          shutdownWhenReported = None
+          worker = new Worker(conf, workerArgs)
+          exitPath(worker)
+          assert(shutdownWhenReported.contains(true))
+          assert(worker.workerStatusManager.getWorkerState() == PbWorkerStatus.State.Exit)
+        }
+    } finally {
       mockedMasterClient.close()
     }
   }

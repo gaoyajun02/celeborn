@@ -17,17 +17,21 @@
 
 package org.apache.celeborn.common.rpc.netty
 
-import java.util.concurrent.ExecutionException
+import java.util.concurrent.{ExecutionException, LinkedBlockingQueue, TimeUnit}
 
 import scala.concurrent.duration._
 
+import com.google.common.base.Throwables
 import org.mockito.Mockito.mock
 import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
 
 import org.apache.celeborn.common.CelebornConf
+import org.apache.celeborn.common.client.MasterNotLeaderException
 import org.apache.celeborn.common.exception.CelebornException
 import org.apache.celeborn.common.metrics.source.Role
 import org.apache.celeborn.common.network.client.TransportClient
+import org.apache.celeborn.common.network.sasl.SecretRegistry
+import org.apache.celeborn.common.network.sasl.registration.RegistrationInfo
 import org.apache.celeborn.common.protocol.TransportModuleConstants
 import org.apache.celeborn.common.rpc._
 
@@ -63,6 +67,35 @@ class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
     }
     assert(e.getCause.isInstanceOf[RpcEndpointNotFoundException])
     assert(e.getCause.getMessage.contains(uri))
+  }
+
+  test("ask through a stopped RPC environment fails immediately") {
+    val endpointName = "stopped-rpc-env"
+    env.setupEndpoint(
+      endpointName,
+      new RpcEndpoint {
+        override val rpcEnv: RpcEnv = env
+        override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
+          case message => context.reply(message)
+        }
+      })
+    val clientEnv = createRpcEnv(createCelebornConf(), "stopped-client", 0, clientMode = true)
+    try {
+      val endpointRef = clientEnv.setupEndpointRef(env.address, endpointName)
+
+      clientEnv.shutdown()
+      clientEnv.awaitTermination()
+
+      failAfter(5.seconds) {
+        val e = intercept[CelebornException] {
+          endpointRef.askSync[String]("hello")
+        }
+        assert(e.getCause.isInstanceOf[RpcEnvStoppedException])
+      }
+    } finally {
+      clientEnv.shutdown()
+      clientEnv.awaitTermination()
+    }
   }
 
   test("advertise address different from bind address") {
@@ -113,6 +146,68 @@ class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
     assertRequestMessageEquals(
       msg3,
       RequestMessage(nettyEnv, client, msg3.serialize(nettyEnv)))
+  }
+
+  test("ask and send retain remote origin even with a forged local sender address") {
+    val observed = new LinkedBlockingQueue[RpcMessageOrigin]()
+    val errors = new LinkedBlockingQueue[Throwable]()
+    val received = new LinkedBlockingQueue[String]()
+    val local = env.setupEndpoint(
+      "origin-authorization",
+      new ThreadSafeRpcEndpoint {
+        override val rpcEnv: RpcEnv = env
+        override def authorize(origin: RpcMessageOrigin, message: Any): Unit = {
+          observed.add(origin)
+          if (!origin.isLocal) {
+            throw new SecurityException("Remote request denied")
+          }
+        }
+        override def receive: PartialFunction[Any, Unit] = {
+          case message: String => received.add(message)
+        }
+        override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
+          case message: String =>
+            received.add(message)
+            context.reply(message)
+        }
+        override def onError(cause: Throwable): Unit = { errors.add(cause) }
+      })
+    val remoteEnv = createRpcEnv(createCelebornConf(), "origin-client", 0)
+      .asInstanceOf[NettyRpcEnv]
+    try {
+      val remote = remoteEnv.setupEndpointRef(env.address, "origin-authorization")
+      remote.send("remote-send")
+      assert(errors.poll(5, TimeUnit.SECONDS).isInstanceOf[SecurityException])
+      val sendOrigin = observed.poll(5, TimeUnit.SECONDS)
+      assert(sendOrigin != null && !sendOrigin.isLocal && sendOrigin.receivingRpcEnv.contains(env))
+
+      val failure = intercept[CelebornException](remote.askSync[String]("remote-ask"))
+      assert(failure.getCause.isInstanceOf[SecurityException])
+      assert(errors.poll(5, TimeUnit.SECONDS).isInstanceOf[SecurityException])
+      val askOrigin = observed.poll(5, TimeUnit.SECONDS)
+      assert(askOrigin != null && !askOrigin.isLocal && askOrigin.receivingRpcEnv.contains(env))
+
+      val connection = remoteEnv.createClient(env.address)
+      val forged =
+        new RequestMessage(env.address, remote.asInstanceOf[NettyRpcEndpointRef], "forged")
+      connection.send(forged.serialize(remoteEnv))
+      assert(errors.poll(5, TimeUnit.SECONDS).isInstanceOf[SecurityException])
+      val forgedOrigin = observed.poll(5, TimeUnit.SECONDS)
+      assert(forgedOrigin != null)
+      assert(!forgedOrigin.isLocal && forgedOrigin.receivingRpcEnv.contains(env))
+      assert(received.isEmpty)
+
+      local.send("local-send")
+      assert(local.askSync[String]("local-ask") == "local-ask")
+      assert(received.poll(5, TimeUnit.SECONDS) == "local-send")
+      assert(received.poll(5, TimeUnit.SECONDS) == "local-ask")
+      assert(observed.poll(5, TimeUnit.SECONDS).isLocal)
+      assert(observed.poll(5, TimeUnit.SECONDS).isLocal)
+    } finally {
+      remoteEnv.shutdown()
+      remoteEnv.awaitTermination()
+      env.stop(local)
+    }
   }
 
   test("StackOverflowError should be sent back and Dispatcher should survive") {
@@ -180,4 +275,89 @@ class NettyRpcEnvSuite extends RpcEnvSuite with TimeLimits {
     }
   }
 
+  /**
+   * Sets up an endpoint ref from an application with a registration bootstrap to a server whose
+   * registration check is `checkRegistration`, and returns the failure.
+   */
+  private def failedRegistration(
+      conf: CelebornConf,
+      checkRegistration: () => Boolean): Exception = {
+    val registry = new SecretRegistry {
+      override def register(appId: String, secret: String): Unit = {}
+      override def unregister(appId: String): Unit = {}
+      override def isRegistered(appId: String): Boolean = false
+      override def getSecretKey(appId: String): String = null
+      override def registrationEnabled(): Boolean = checkRegistration()
+    }
+    val serverEnv = RpcEnv.create(
+      "server",
+      transportModule,
+      "localhost",
+      0,
+      conf,
+      Role.MASTER,
+      Some(new RpcSecurityContextBuilder()
+        .withServerSaslContext(new ServerSaslContextBuilder()
+          .withAddRegistrationBootstrap(true)
+          .withSecretRegistry(registry)
+          .build())
+        .build()))
+    val clientEnv = RpcEnv.create(
+      "app",
+      transportModule,
+      "localhost",
+      0,
+      conf,
+      Role.CLIENT,
+      Some(new RpcSecurityContextBuilder()
+        .withClientSaslContext(new ClientSaslContextBuilder()
+          .withAddRegistrationBootstrap(true)
+          .withAppId("app")
+          .withSaslUser("app")
+          .withSaslPassword("secret")
+          .withRegistrationInfo(new RegistrationInfo())
+          .build())
+        .build()))
+    try {
+      intercept[Exception] {
+        clientEnv.setupEndpointRef(serverEnv.address, RpcEndpointVerifier.NAME)
+      }
+    } finally {
+      clientEnv.shutdown()
+      clientEnv.awaitTermination()
+      serverEnv.shutdown()
+      serverEnv.awaitTermination()
+    }
+  }
+
+  test("registration rejected by a follower master fails with the redirect") {
+    val e = failAfter(30.seconds) {
+      failedRegistration(
+        createCelebornConf(),
+        () =>
+          throw new RuntimeException(
+            new MasterNotLeaderException("follower:9097", "leader:9097", null)))
+    }
+    val causes = Throwables.getCausalChain(e)
+    assert(
+      causes.stream().anyMatch(_.isInstanceOf[MasterNotLeaderException]),
+      Throwables.getStackTraceAsString(e))
+    assert(
+      !causes.stream().anyMatch(_.isInstanceOf[OutboxStoppedException]),
+      Throwables.getStackTraceAsString(e))
+  }
+
+  test("registration rejected for another reason still fails without retrying") {
+    // A retry would first wait 30 seconds.
+    val conf = createCelebornConf()
+      .set(s"celeborn.$transportModule.io.maxRetries", "3")
+      .set(s"celeborn.$transportModule.io.retryWait", "30s")
+    val start = System.nanoTime()
+    val e = failedRegistration(conf, () => false)
+    val elapsed = (System.nanoTime() - start).nanos
+    assert(
+      !Throwables.getCausalChain(e).stream().anyMatch(_.isInstanceOf[MasterNotLeaderException]),
+      Throwables.getStackTraceAsString(e))
+    assert(elapsed < 15.seconds, s"registration failure took ${elapsed.toMillis} ms")
+  }
 }

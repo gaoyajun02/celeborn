@@ -112,7 +112,7 @@ upload_nexus_staging() {
 
   export JAVA_HOME=$JAVA17_HOME
   echo "Deploying celeborn-client-spark-4-shaded_2.13"
-  ${PROJECT_DIR}/build/sbt -Pspark-4.1 "clean;celeborn-client-spark-4-shaded/publishSigned"
+  ${PROJECT_DIR}/build/sbt -Pspark-4.2 "clean;celeborn-client-spark-4-shaded/publishSigned"
   export JAVA_HOME=$JAVA8_HOME
 
   echo "Deploying celeborn-client-flink-1.18-shaded_2.12"
@@ -133,6 +133,9 @@ upload_nexus_staging() {
 
   echo "Deploying celeborn-client-flink-2.2-shaded_2.12"
   ${PROJECT_DIR}/build/sbt -Pflink-2.2 "clean;celeborn-client-flink-2_2-shaded/publishSigned"
+
+  echo "Deploying celeborn-client-flink-2.3-shaded_2.12"
+  ${PROJECT_DIR}/build/sbt -Pflink-2.3 "clean;celeborn-client-flink-2_3-shaded/publishSigned"
   export JAVA_HOME=$JAVA8_HOME
 
   echo "Deploying celeborn-client-mr-shaded_2.12"

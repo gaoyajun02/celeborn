@@ -33,19 +33,21 @@ import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.Duration
 import scala.util.Random
+import scala.util.control.NonFatal
 
 import com.google.common.annotations.VisibleForTesting
 import com.google.common.cache.{Cache, CacheBuilder}
-import org.roaringbitmap.RoaringBitmap
 
 import org.apache.celeborn.client.LifecycleManager.{ShuffleAllocatedWorkers, ShuffleFailedWorkers}
-import org.apache.celeborn.client.listener.WorkerStatusListener
+import org.apache.celeborn.client.listener.{MapperEndCallback, PartitionReviveListener, ShuffleAssignmentListener, ShuffleCommitListener, ShuffleMappingListener, WorkerStatusListener}
+import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus
 import org.apache.celeborn.common.{CelebornConf, CommitMetadata}
 import org.apache.celeborn.common.CelebornConf.ACTIVE_STORAGE_TYPES
 import org.apache.celeborn.common.client.{ApplicationInfoProvider, MasterClient}
 import org.apache.celeborn.common.identity.{IdentityProvider, UserIdentifier}
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.{ApplicationMeta, ShufflePartitionLocationInfo, WorkerInfo}
+import org.apache.celeborn.common.metrics.ClientMetric
 import org.apache.celeborn.common.metrics.source.Role
 import org.apache.celeborn.common.network.protocol.{SerdeVersion, TransportMessagesHelper}
 import org.apache.celeborn.common.network.sasl.registration.RegistrationInfo
@@ -73,10 +75,22 @@ object LifecycleManager {
   type ShuffleAllocatedWorkers =
     ConcurrentHashMap[Int, ConcurrentHashMap[String, ShufflePartitionLocationInfo]]
   type ShuffleFailedWorkers = ConcurrentHashMap[WorkerInfo, (StatusCode, Long)]
+
+  // Push failures caused by the replica, which count against the replica worker.
+  private val replicaReviveCauses = Set(
+    StatusCode.PUSH_DATA_WRITE_FAIL_REPLICA,
+    StatusCode.PUSH_DATA_CREATE_CONNECTION_FAIL_REPLICA,
+    StatusCode.PUSH_DATA_CONNECTION_EXCEPTION_REPLICA,
+    StatusCode.PUSH_DATA_TIMEOUT_REPLICA,
+    StatusCode.PUSH_DATA_FAIL_NON_CRITICAL_CAUSE_REPLICA,
+    StatusCode.PUSH_DATA_REPLICA_WORKER_EXCLUDED,
+    StatusCode.REPLICATE_DATA_FAILED)
 }
 
 class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends RpcEndpoint
   with Logging {
+
+  Utils.validateApplicationId(appUniqueId)
 
   private val lifecycleHost = Utils.localHostName(conf)
 
@@ -109,7 +123,10 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   private val shuffleIdMapping = JavaUtils.newConcurrentHashMap[
     Int,
     scala.collection.mutable.LinkedHashMap[String, (Int, Boolean)]]()
-  private val celebornShuffleIdToAppShuffleIdMap = JavaUtils.newConcurrentHashMap[Int, Int]()
+  private val celebornShuffleIdToAppShuffleIdMap = JavaUtils.newConcurrentHashMap[Int, Integer]()
+  // Partial-read integrity failures must survive physical shuffle generations. Spark can retain
+  // successful sibling task results when rerunning a stage, including results from corrupt data.
+  private val failedIntegrityShuffles = JavaUtils.newConcurrentHashMap[Int, String]()
   private val shuffleIdGenerator = new AtomicInteger(0)
   // app shuffle id -> whether shuffle is determinate, rerun of a indeterminate shuffle gets different result
   private val appShuffleDeterminateMap = JavaUtils.newConcurrentHashMap[Int, Boolean]();
@@ -123,6 +140,11 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   private val batchRemoveExpiredShufflesEnabled = conf.batchHandleRemoveExpiredShufflesEnabled
 
   private val excludedWorkersFilter = conf.registerShuffleFilterExcludedWorkerEnabled
+
+  private val dynamicResourceUpdateTime = conf.clientShuffleDynamicResourceUpdateTime
+  private val endpointReadyWorkersRefreshLock = new Object
+  private var endpointReadyWorkersRefreshInProgress = false
+  private var lastEndpointReadyWorkersRefreshAttemptTime = 0L
 
   private val registerShuffleResponseRpcCache: Cache[Int, ByteBuffer] = CacheBuilder.newBuilder()
     .concurrencyLevel(rpcCacheConcurrencyLevel)
@@ -177,6 +199,8 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       conf.clientRpcSharedThreads,
       30)
   val ec = ExecutionContext.fromExecutor(rpcSharedThreadPool)
+  private val replicaReleasePool =
+    ThreadUtils.newDaemonCachedThreadPool("celeborn-client-lifecycle-manager-replica-release", 4)
 
   // init driver celeborn LifecycleManager rpc service
   override val rpcEnv: RpcEnv = RpcEnv.create(
@@ -222,8 +246,23 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   }
 
   private val masterClient = new MasterClient(masterRpcEnvInUse, conf, false)
+  private val clientMetricsEnabled = conf.metricsSystemEnable && conf.clientMetricsEnabled
+  val clientSource: Option[CelebornClientSource] =
+    if (clientMetricsEnabled) Some(new CelebornClientSource(conf)) else None
+
   val commitManager = new CommitManager(appUniqueId, conf, this)
   val workerStatusTracker = new WorkerStatusTracker(conf, this)
+  clientSource.foreach { source =>
+    source.addGauge(CelebornClientSource.ACTIVE_SHUFFLE_COUNT) { () =>
+      registeredShuffle.size
+    }
+    source.addGauge(CelebornClientSource.EXCLUDED_WORKER_COUNT) { () =>
+      workerStatusTracker.excludedWorkers.size
+    }
+    source.addGauge(CelebornClientSource.SHUTTING_WORKER_COUNT) { () =>
+      workerStatusTracker.shuttingWorkers.size
+    }
+  }
   private val heartbeater =
     new ApplicationHeartbeater(
       appUniqueId,
@@ -236,7 +275,15 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       },
       workerStatusTracker,
       registeredShuffle,
-      reason => cancelAllActiveStages(reason))
+      reason => cancelAllActiveStages(reason),
+      () =>
+        clientSource.map(_.getMetricsSnapshot().asJava)
+          .getOrElse(java.util.Collections.emptyMap[String, ClientMetric]()))
+
+  private[client] def incClientCounter(name: String, value: Long = 1L): Unit = {
+    clientSource.foreach(_.incCounter(name, value))
+  }
+
   private def resetFallbackCounts(counts: ConcurrentHashMap[String, java.lang.Long])
       : Map[String, java.lang.Long] = {
     val fallbackCounts = new util.HashMap[String, java.lang.Long]()
@@ -295,6 +342,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     commitManager.stop()
     changePartitionManager.stop()
     releasePartitionManager.stop()
+    ThreadUtils.shutdown(replicaReleasePool)
     heartbeater.stop()
 
     masterClient.close()
@@ -441,7 +489,8 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
           numPartitions,
           crc32PerPartition,
           bytesWrittenPerPartition,
-          serdeVersion) =>
+          serdeVersion,
+          metrics) =>
       logTrace(s"Received MapperEnd TaskEnd request, " +
         s"${Utils.makeMapKey(shuffleId, mapId, attemptId)}")
       val partitionType = getPartitionType(shuffleId)
@@ -457,7 +506,8 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
             numPartitions,
             crc32PerPartition,
             bytesWrittenPerPartition,
-            serdeVersion)
+            serdeVersion,
+            metrics)
         case PartitionType.MAP =>
           handleMapPartitionEnd(
             context,
@@ -551,12 +601,24 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       endMapIndex: Int,
       crc32: Int,
       bytesWritten: Long): Unit = {
-    val (isValid, errorMessage) = commitManager.finishPartition(
-      shuffleId,
-      partitionId,
-      startMapIndex,
-      endMapIndex,
-      new CommitMetadata(crc32, bytesWritten))
+    val (isValid, errorMessage) = integrityFailureForShuffle(shuffleId) match {
+      case Some(error) => (false, error)
+      case None =>
+        val result = commitManager.finishPartition(
+          shuffleId,
+          partitionId,
+          startMapIndex,
+          endMapIndex,
+          new CommitMetadata(crc32, bytesWritten))
+        // MAP readers also use finite ranges, but validate each subpartition range independently.
+        if (!result._1 && endMapIndex != Integer.MAX_VALUE &&
+          getPartitionType(shuffleId) == PartitionType.REDUCE) {
+          if (failedIntegrityShuffles.putIfAbsent(shuffleId, result._2) == null) {
+            reportIntegrityFailure(shuffleId)
+          }
+        }
+        result
+    }
     var response: PbReadReducerPartitionEndResponse = null
     if (isValid) {
       response =
@@ -567,6 +629,38 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         StatusCode.READ_REDUCER_PARTITION_END_FAILED.getValue).setErrorMsg(errorMessage).build()
     }
     context.reply(response)
+  }
+
+  private def integrityFailure(
+      shuffleIds: mutable.LinkedHashMap[String, (Int, Boolean)]): Option[String] = {
+    // Healthy applications do not scan shuffle mappings or allocate failure state per task.
+    if (failedIntegrityShuffles.isEmpty) {
+      None
+    } else {
+      shuffleIds.synchronized {
+        shuffleIds.valuesIterator
+          .map { case (shuffleId, _) => failedIntegrityShuffles.get(shuffleId) }
+          .find(_ != null)
+      }
+    }
+  }
+
+  private def integrityFailureForShuffle(shuffleId: Int): Option[String] = {
+    if (failedIntegrityShuffles.isEmpty) {
+      None
+    } else {
+      Option(failedIntegrityShuffles.get(shuffleId)).orElse {
+        shuffleIdMapping.values().asScala.flatMap { shuffleIds =>
+          shuffleIds.synchronized {
+            if (shuffleIds.valuesIterator.exists(_._1 == shuffleId)) {
+              integrityFailure(shuffleIds)
+            } else {
+              None
+            }
+          }
+        }.take(1).toList.headOption
+      }
+    }
   }
 
   def setupEndpoints(
@@ -859,8 +953,10 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         partitionLocationInfo.addReplicaPartitions(replicaLocations)
         allocatedWorkers.put(workerInfo.toUniqueId, partitionLocationInfo)
       }
+      workerStatusTracker.addEndpointReadyWorkers(candidatesWorkers.asScala.toSet)
       shuffleAllocatedWorkers.put(shuffleId, allocatedWorkers)
       registeredShuffle.add(shuffleId)
+      incClientCounter(CelebornClientSource.REGISTERED_SHUFFLE_COUNT)
       commitManager.registerShuffle(
         shuffleId,
         numMappers,
@@ -874,6 +970,99 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         StatusCode.SUCCESS,
         allPrimaryPartitionLocations,
         serdeVersion))
+      reportShuffleAssignment(shuffleId, slots)
+    }
+  }
+
+  private def reportShuffleAssignment(shuffleId: Int, slots: WorkerResource): Unit = {
+    shuffleAssignmentListener.foreach { listener =>
+      val workerSlots = new util.HashMap[String, Integer]()
+      slots.asScala.foreach { case (workerInfo, (primaryLocations, replicaLocations)) =>
+        val numSlots = primaryLocations.size + replicaLocations.size
+        if (numSlots > 0) {
+          workerSlots.put(workerInfo.toUniqueId, numSlots)
+        }
+      }
+      try {
+        listener.onShuffleAssigned(
+          shuffleId,
+          celebornShuffleIdToAppShuffleIdMap.getOrDefault(shuffleId, shuffleId),
+          workerSlots)
+      } catch {
+        case NonFatal(e) =>
+          logWarning(s"Failed to report the slot assignment of shuffle $shuffleId.", e)
+      }
+    }
+  }
+
+  private[client] def onShuffleCommitted(
+      shuffleId: Int,
+      commitFilesTimeMs: Long,
+      committed: ShuffleCommittedInfo,
+      primaryLocations: util.Collection[PartitionLocation],
+      dataLost: Boolean): Unit = {
+    try {
+      shuffleCommitListener.foreach { listener =>
+        // A late split can advance latestPartitionLocation after the commit requests were built.
+        val latestEpochs = mutable.HashMap.empty[Int, Int]
+        primaryLocations.asScala.foreach { location =>
+          val id = location.getId
+          latestEpochs(id) = math.max(latestEpochs.getOrElse(id, -1), location.getEpoch)
+        }
+        val epochs = latestEpochs.values
+        listener.onShuffleCommitted(
+          shuffleId,
+          commitFilesTimeMs,
+          committed.currentShuffleFileCount.sum(),
+          committed.currentShuffleWritten.sum(),
+          if (epochs.isEmpty) -1 else epochs.min,
+          if (epochs.isEmpty) -1 else epochs.max,
+          dataLost)
+      }
+    } catch {
+      case NonFatal(e) => logWarning(s"Failed to report the commit of shuffle $shuffleId.", e)
+    } finally {
+      // Retries skip this completed stage even if the commit listener was interrupted.
+      reportStageEnd(shuffleId)
+      // Keep the workers for reruns and speculative tasks, but release the partition locations.
+      workerSnapshots(shuffleId).values().asScala.foreach { locations =>
+        locations.removeAllPrimaryPartitions()
+        locations.removeAllReplicaPartitions()
+      }
+    }
+  }
+
+  private[client] def reportPartitionRevives(
+      shuffleId: Int,
+      requests: Array[ChangePartitionRequest]): Unit = {
+    partitionReviveListener.foreach { listener =>
+      val workerRevives = new util.HashMap[String, util.Map[StatusCode, Integer]]()
+      requests.foreach { request =>
+        // Requests without a cause or an old location do not come from Revive.
+        for (cause <- request.causes; oldPartition <- Option(request.oldPartition)) {
+          val location =
+            if (LifecycleManager.replicaReviveCauses.contains(cause) && oldPartition.hasPeer) {
+              oldPartition.getPeer
+            } else {
+              oldPartition
+            }
+          val causes = workerRevives.computeIfAbsent(
+            location.getWorker.toUniqueId,
+            _ => new util.HashMap[StatusCode, Integer]())
+          causes.put(cause, causes.getOrDefault(cause, 0) + 1)
+        }
+      }
+      if (!workerRevives.isEmpty) {
+        try {
+          listener.onPartitionsRevived(
+            shuffleId,
+            celebornShuffleIdToAppShuffleIdMap.getOrDefault(shuffleId, shuffleId),
+            workerRevives)
+        } catch {
+          case NonFatal(e) =>
+            logWarning(s"Failed to report the partition revives of shuffle $shuffleId.", e)
+        }
+      }
     }
   }
 
@@ -940,7 +1129,8 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       numPartitions: Int,
       crc32PerPartition: Array[Int],
       bytesWrittenPerPartition: Array[Long],
-      serdeVersion: SerdeVersion): Unit = {
+      serdeVersion: SerdeVersion,
+      metrics: MapperMetrics): Unit = {
 
     val (mapperAttemptFinishedSuccess, allMapperFinished) =
       commitManager.finishMapperAttempt(
@@ -952,6 +1142,11 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         numPartitions = numPartitions,
         crc32PerPartition = crc32PerPartition,
         bytesWrittenPerPartition = bytesWrittenPerPartition)
+    // finishMapperAttempt accepts at most one attempt per mapId, so the callback fires
+    // exactly once per accepted attempt and no extra dedup is needed.
+    if (mapperAttemptFinishedSuccess) {
+      mapperEndCallback.foreach(_.onMapperEnd(shuffleId, mapId, attemptId, metrics))
+    }
     if (mapperAttemptFinishedSuccess && allMapperFinished) {
       // last mapper finished. call mapper end
       logInfo(s"Last MapperEnd, call StageEnd with shuffleKey:" +
@@ -1025,10 +1220,26 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       commitManager.areAllMapperAttemptsFinished(shuffleId)
     }
 
+    def reportWriterMapping(shuffleId: Int): Unit = {
+      if (shuffleMappingListener != null) {
+        reportShuffleMapping(appShuffleId, appShuffleIdentifier, shuffleId, fetchStatus(shuffleId))
+      }
+    }
+
     shuffleIds.synchronized {
+      if (integrityFailure(shuffleIds).isDefined) {
+        context.reply(PbGetShuffleIdResponse.newBuilder()
+          .setShuffleId(UNKNOWN_APP_SHUFFLE_ID)
+          .setSuccess(false)
+          .build())
+        return
+      }
       if (isWriter) {
         shuffleIds.get(appShuffleIdentifier) match {
-          case Some((shuffleId, _)) =>
+          case Some((shuffleId, available)) =>
+            if (available) {
+              reportWriterMapping(shuffleId)
+            }
             val pbGetShuffleIdResponse =
               PbGetShuffleIdResponse.newBuilder().setShuffleId(shuffleId).setSuccess(true).build()
             context.reply(pbGetShuffleIdResponse)
@@ -1067,6 +1278,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
                   shuffleIds.put(appShuffleIdentifier, (newShuffleId, true))
                   newShuffleId
                 }
+              reportWriterMapping(shuffleId)
               val pbGetShuffleIdResponse =
                 PbGetShuffleIdResponse.newBuilder().setShuffleId(shuffleId).setSuccess(true).build()
               context.reply(pbGetShuffleIdResponse)
@@ -1110,12 +1322,27 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     }
     var ret = true
     shuffleIds.synchronized {
+      if (integrityFailure(shuffleIds).isDefined) {
+        // A FetchFailed would allow Spark to keep results from corrupt sibling tasks.
+        // Return false so the reader surfaces the validation error as a task failure.
+        context.reply(PbReportShuffleFetchFailureResponse.newBuilder()
+          .setSuccess(false)
+          .build())
+        return
+      }
       shuffleIds.find(e => e._2._1 == shuffleId) match {
         case Some((appShuffleIdentifier, (shuffleId, true))) =>
           if (invokeReportTaskShuffleFetchFailurePreCheck(taskId)) {
             logInfo(s"handle fetch failure for appShuffleId $appShuffleId shuffleId $shuffleId")
+            incClientCounter(CelebornClientSource.SHUFFLE_FETCH_FAILURE_COUNT)
             ret = invokeAppShuffleTrackerCallback(appShuffleId)
+            if (ret) incClientCounter(CelebornClientSource.STAGE_RERUN_COUNT)
             shuffleIds.put(appShuffleIdentifier, (shuffleId, false))
+            reportShuffleMapping(
+              appShuffleId,
+              appShuffleIdentifier,
+              shuffleId,
+              FetchStatus.UNAVAILABLE)
           } else {
             logInfo(
               s"Ignoring fetch failure from appShuffleIdentifier $appShuffleIdentifier shuffleId $shuffleId taskId $taskId")
@@ -1149,6 +1376,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       shuffleIds.get(appShuffleIdentifier) match {
         case Some((shuffleId, true)) =>
           ret = invokeAppShuffleTrackerCallback(appShuffleId)
+          if (ret) incClientCounter(CelebornClientSource.STAGE_RERUN_COUNT)
           unregisterShuffle(shuffleId)
           shuffleIds.put(appShuffleIdentifier, (shuffleId, false))
         case Some((shuffleId, false)) =>
@@ -1212,17 +1440,11 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         s"$shuffleId not registered, maybe no shuffle data within this stage.")
       // record in stageEndShuffleSet
       commitManager.setStageEnd(shuffleId)
+      reportStageEnd(shuffleId)
       return
     }
 
-    if (commitManager.tryFinalCommit(shuffleId)) {
-      // Here we only clear PartitionLocation info in shuffleAllocatedWorkers.
-      // Since rerun or speculation task may running after we handle StageEnd.
-      workerSnapshots(shuffleId).asScala.foreach { case (_, partitionLocationInfo) =>
-        partitionLocationInfo.removeAllPrimaryPartitions()
-        partitionLocationInfo.removeAllReplicaPartitions()
-      }
-    }
+    commitManager.tryFinalCommit(shuffleId)
   }
 
   private def handleMapPartitionEnd(
@@ -1264,6 +1486,10 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   }
 
   def unregisterShuffle(shuffleId: Int): Unit = {
+    unregisterShuffle(shuffleId, notifyUnavailable = true)
+  }
+
+  private def unregisterShuffle(shuffleId: Int, notifyUnavailable: Boolean): Unit = {
     if (getPartitionType(shuffleId) == PartitionType.REDUCE) {
       // if StageEnd has not been handled, trigger StageEnd
       if (!commitManager.isStageEnd(shuffleId)) {
@@ -1279,28 +1505,45 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         }
       }
     }
-    celebornShuffleIdToAppShuffleIdMap.remove(shuffleId)
+    val appShuffleId = celebornShuffleIdToAppShuffleIdMap.remove(shuffleId)
     // add shuffleKey to delay shuffle removal set
     unregisterShuffleTime.put(shuffleId, System.currentTimeMillis())
+    if (appShuffleId != null && notifyUnavailable && shuffleMappingListener != null) {
+      val shuffleIds = shuffleIdMapping.get(appShuffleId)
+      if (shuffleIds == null) {
+        reportShuffleMapping(appShuffleId, "", shuffleId, FetchStatus.UNAVAILABLE)
+      } else {
+        shuffleIds.synchronized {
+          if (shuffleIds.valuesIterator.find(_._1 == shuffleId).forall(_._2)) {
+            reportShuffleMapping(appShuffleId, "", shuffleId, FetchStatus.UNAVAILABLE)
+          }
+        }
+      }
+    }
 
     logInfo(s"Unregister for $shuffleId success.")
   }
 
   def unregisterAppShuffle(appShuffleId: Int, hasMapping: Boolean): Unit = {
     logInfo(s"Unregister appShuffleId $appShuffleId starts...")
-    appShuffleDeterminateMap.remove(appShuffleId)
+    val wasRegistered = appShuffleDeterminateMap.keySet().remove(appShuffleId)
     if (hasMapping) {
       val shuffleIds = shuffleIdMapping.remove(appShuffleId)
       if (shuffleIds != null) {
-        shuffleIds.synchronized(
-          shuffleIds.values.map {
-            case (shuffleId, _) =>
-              unregisterShuffle(shuffleId)
-              unregisterShuffleCallback.foreach(c => c.accept(shuffleId))
-          })
+        shuffleIds.synchronized {
+          shuffleIds.valuesIterator.foreach { case (shuffleId, available) =>
+            unregisterShuffle(shuffleId, notifyUnavailable = available)
+            failedIntegrityShuffles.remove(shuffleId)
+            unregisterShuffleCallback.foreach(c => c.accept(shuffleId))
+          }
+        }
       }
     } else {
       unregisterShuffle(appShuffleId)
+      if (wasRegistered) {
+        reportShuffleMapping(appShuffleId, "", appShuffleId, FetchStatus.UNAVAILABLE)
+      }
+      failedIntegrityShuffles.remove(appShuffleId)
     }
   }
 
@@ -1611,6 +1854,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       // [[releasePartitionLocation]]. Now in the slots are all the successful partition
       // locations.
       logWarning(s"Reserve buffers for $shuffleId still fail after retrying, clear buffers.")
+      incClientCounter(CelebornClientSource.RESERVE_SLOTS_FAILURE_COUNT)
       destroySlotsWithRetry(shuffleId, slots)
     } else {
       logInfo(s"Reserve buffer success for shuffleId $shuffleId")
@@ -1654,7 +1898,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       PartitionLocation.Mode.PRIMARY,
       null,
       new StorageInfo("", storageTypes.head, availableStorageTypes),
-      new RoaringBitmap())
+      null)
     if (pushReplicateEnabled) {
       var replicaIndex = (primaryIndex + 1) % candidates.size
       while (pushRackAwareEnabled && isOnSameRack(primaryIndex, replicaIndex)
@@ -1676,7 +1920,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         PartitionLocation.Mode.REPLICA,
         primaryLocation,
         new StorageInfo("", storageTypes.head, availableStorageTypes),
-        new RoaringBitmap())
+        null)
       primaryLocation.setPeer(replicaLocation)
       val primaryAndReplicaPairs = slots.computeIfAbsent(candidates(replicaIndex), newLocationFunc)
       primaryAndReplicaPairs._2.add(replicaLocation)
@@ -1703,6 +1947,22 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       endpoint: RpcEndpointRef,
       var retryTimes: Int,
       var startTime: Long)
+
+  /** Best-effort: a failed or rejected release only leaves the replica until shuffle expiry. */
+  private[client] def releaseReplicaSlotsAsync(
+      shuffleId: Int,
+      replicaSlots: WorkerResource): Unit = {
+    try {
+      replicaReleasePool.submit(new Runnable {
+        override def run(): Unit = Utils.tryLogNonFatalError {
+          destroySlotsWithRetry(shuffleId, replicaSlots)
+        }
+      })
+    } catch {
+      case NonFatal(e) =>
+        logWarning(s"Skip releasing committed replicas for shuffle $shuffleId.", e)
+    }
+  }
 
   /**
    * For the slots that need to be destroyed, LifecycleManager will ask the corresponding worker
@@ -1850,12 +2110,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   def requestMasterRequestSlotsWithRetry(
       shuffleId: Int,
       ids: util.ArrayList[Integer]): RequestSlotsResponse = {
-    val excludedWorkerSet =
-      if (excludedWorkersFilter) {
-        workerStatusTracker.excludedWorkers.asScala.keys.toSet
-      } else {
-        Set.empty[WorkerInfo]
-      }
+    val excludedWorkerSet = currentExcludedWorkerSet
     // UserResourceConsumption and DiskInfo are eliminated from WorkerInfo
     // during serialization of RequestSlots
     val req =
@@ -1873,10 +2128,148 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         true,
         clientTagsExpr)
     val res = requestMasterRequestSlots(req)
-    if (res.status != StatusCode.SUCCESS) {
-      requestMasterRequestSlots(req)
+    val finalRes =
+      if (res.status != StatusCode.SUCCESS) {
+        requestMasterRequestSlots(req)
+      } else {
+        res
+      }
+    if (finalRes.status != StatusCode.SUCCESS) {
+      incClientCounter(CelebornClientSource.REQUEST_SLOTS_FAILURE_COUNT)
+    }
+    finalRes
+  }
+
+  private def syncEndpointReadyWorkers(
+      shuffleId: Int,
+      workersFromMaster: Set[WorkerInfo]): Unit = {
+    val currentEndpointReadyWorkers = workerStatusTracker.endpointReadyWorkers
+    val workersToRemove = currentEndpointReadyWorkers.diff(workersFromMaster)
+    val workersToConnect = workersFromMaster.diff(currentEndpointReadyWorkers)
+    val connectFailedWorkers = new ShuffleFailedWorkers()
+    setupEndpoints(workersToConnect.asJava, shuffleId, connectFailedWorkers)
+    workerStatusTracker.recordWorkerFailure(connectFailedWorkers)
+
+    val connectedWorkers = workersToConnect.diff(connectFailedWorkers.asScala.keySet)
+    workerStatusTracker.addEndpointReadyWorkers(connectedWorkers)
+    workerStatusTracker.removeEndpointReadyWorkers(workersToRemove)
+  }
+
+  private[client] def refreshEndpointReadyWorkersFromMaster(shuffleId: Int): Unit = {
+    val shouldRefresh = endpointReadyWorkersRefreshLock.synchronized {
+      var waitedForRefresh = false
+      val waitDeadline = System.currentTimeMillis() + rpcAskTimeoutMs
+      var remainingWaitTime = rpcAskTimeoutMs
+      while (endpointReadyWorkersRefreshInProgress && remainingWaitTime > 0) {
+        // Reuse the in-flight result instead of letting this revive observe an incomplete pool.
+        waitedForRefresh = true
+        try {
+          endpointReadyWorkersRefreshLock.wait(remainingWaitTime)
+        } catch {
+          case _: InterruptedException =>
+            Thread.currentThread().interrupt()
+            return
+        }
+        remainingWaitTime = waitDeadline - System.currentTimeMillis()
+      }
+      if (endpointReadyWorkersRefreshInProgress) {
+        logWarning(
+          s"Timed out after ${rpcAskTimeoutMs}ms waiting for the in-flight endpoint-ready " +
+            "workers refresh; continue using the current worker pool.")
+      }
+
+      val currentTime = System.currentTimeMillis()
+      val refreshIntervalElapsed = lastEndpointReadyWorkersRefreshAttemptTime == 0L ||
+        currentTime - lastEndpointReadyWorkersRefreshAttemptTime >= dynamicResourceUpdateTime
+      if (!waitedForRefresh && refreshIntervalElapsed) {
+        endpointReadyWorkersRefreshInProgress = true
+        true
+      } else {
+        false
+      }
+    }
+    if (!shouldRefresh) {
+      return
+    }
+
+    try {
+      val requestWorkersRes = requestMasterRequestWorkersWithRetry()
+      StatusCode.fromValue(requestWorkersRes.getStatus) match {
+        case StatusCode.REQUEST_FAILED =>
+          logInfo("ChangePartition requestWorkers RPC request failed.")
+        case StatusCode.SUCCESS =>
+          val availableWorkers =
+            requestWorkersRes.getWorkersList.asScala.map { pbWorkerInfo =>
+              val workerInfo = PbSerDeUtils.fromPbWorkerInfo(pbWorkerInfo)
+              if (pbWorkerInfo.getNetworkLocation.nonEmpty) {
+                workerInfo.networkLocation = pbWorkerInfo.getNetworkLocation
+              }
+              workerInfo
+            }.toSet
+          syncEndpointReadyWorkers(shuffleId, availableWorkers)
+          logDebug(
+            s"ChangePartition requestWorkers succeeded with workers " +
+              s"$availableWorkers.")
+        case StatusCode.WORKER_EXCLUDED =>
+          syncEndpointReadyWorkers(shuffleId, Set.empty)
+          logInfo(s"Offer workers for appId $appUniqueId shuffleId $shuffleId failed.")
+        case StatusCode.SLOT_NOT_AVAILABLE =>
+          syncEndpointReadyWorkers(shuffleId, Set.empty)
+          logInfo(
+            s"No eligible workers are available for appId $appUniqueId shuffleId $shuffleId.")
+        case status =>
+          logWarning(
+            s"ChangePartition requestWorkers failed with status $status.")
+      }
+    } finally {
+      endpointReadyWorkersRefreshLock.synchronized {
+        lastEndpointReadyWorkersRefreshAttemptTime = System.currentTimeMillis()
+        endpointReadyWorkersRefreshInProgress = false
+        endpointReadyWorkersRefreshLock.notifyAll()
+      }
+    }
+  }
+
+  private def requestMasterRequestWorkersWithRetry(): PbRequestWorkersResponse = {
+    val excludedWorkerSet = currentExcludedWorkerSet
+    val req = PbRequestWorkers.newBuilder()
+      .setApplicationId(appUniqueId)
+      .setUserIdentifier(PbSerDeUtils.toPbUserIdentifier(userIdentifier))
+      .setMaxWorkers(slotsAssignMaxWorkers)
+      .setTagsExpr(clientTagsExpr)
+      .setShouldReplicate(pushReplicateEnabled)
+      .setAvailableStorageTypes(availableStorageTypes)
+      .addAllExcludedWorkerSet(excludedWorkerSet.map(
+        PbSerDeUtils.toPbWorkerInfo(_, true, true)).asJava)
+      .build()
+    val res = requestMasterRequestWorkers(req)
+    if (StatusCode.fromValue(res.getStatus) == StatusCode.REQUEST_FAILED) {
+      requestMasterRequestWorkers(req)
     } else {
       res
+    }
+  }
+
+  private def currentExcludedWorkerSet: Set[WorkerInfo] = {
+    if (excludedWorkersFilter) {
+      workerStatusTracker.excludedWorkers.asScala.keys.toSet
+    } else {
+      Set.empty
+    }
+  }
+
+  private def requestMasterRequestWorkers(
+      message: PbRequestWorkers): PbRequestWorkersResponse = {
+    try {
+      masterClient.askSync[PbRequestWorkersResponse](
+        message,
+        classOf[PbRequestWorkersResponse])
+    } catch {
+      case e: Exception =>
+        logError("AskSync request workers failed.", e)
+        PbRequestWorkersResponse.newBuilder()
+          .setStatus(StatusCode.REQUEST_FAILED.getValue)
+          .build()
     }
   }
 
@@ -2006,6 +2399,11 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     unregisterShuffleCallback = Some(callback)
   }
 
+  @volatile private var mapperEndCallback: Option[MapperEndCallback] = None
+  def registerMapperEndCallback(callback: MapperEndCallback): Unit = {
+    mapperEndCallback = Some(callback)
+  }
+
   def registerAppShuffleDeterminate(appShuffleId: Int, determinate: Boolean): Unit = {
     appShuffleDeterminateMap.put(appShuffleId, determinate)
   }
@@ -2025,6 +2423,14 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     broadcastGetReducerFileGroupResponseCallback = Some(call)
   }
 
+  @volatile private var cachedBroadcastGetReducerFileGroupResponseCallback
+      : Option[function.Function[Integer, Array[Byte]]] =
+    None
+  def registerCachedBroadcastGetReducerFileGroupResponseCallback(
+      call: function.Function[Integer, Array[Byte]]): Unit = {
+    cachedBroadcastGetReducerFileGroupResponseCallback = Some(call)
+  }
+
   @volatile private var invalidatedBroadcastCallback: Option[Consumer[Integer]] =
     None
   def registerInvalidatedBroadcastCallback(call: Consumer[Integer]): Unit = {
@@ -2042,6 +2448,124 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     celebornSkewShuffleCheckCallback = Some(callback)
   }
 
+  @volatile private var shuffleMappingListener: ShuffleMappingListener = _
+  def registerShuffleMappingListener(listener: ShuffleMappingListener): Unit = {
+    shuffleMappingListener = listener
+  }
+
+  private[client] def hasShuffleMappingListener: Boolean = shuffleMappingListener != null
+
+  private def reportIntegrityFailure(shuffleId: Int): Unit = {
+    if (shuffleMappingListener != null && !conf.clientStageRerunEnabled) {
+      reportShuffleMapping(shuffleId, "", shuffleId, FetchStatus.UNAVAILABLE)
+    } else if (shuffleMappingListener != null) {
+      val mapping = Option(celebornShuffleIdToAppShuffleIdMap.get(shuffleId))
+        .flatMap(appShuffleId =>
+          Option(shuffleIdMapping.get(appShuffleId)).map(appShuffleId.intValue() -> _))
+        .orElse(shuffleIdMapping.asScala.iterator.find { case (_, shuffleIds) =>
+          shuffleIds.synchronized {
+            shuffleIds.valuesIterator.exists(_._1 == shuffleId)
+          }
+        })
+      mapping.foreach { case (appShuffleId, shuffleIds) =>
+        shuffleIds.synchronized {
+          shuffleIds.valuesIterator.map(_._1).toList.distinct.foreach(id =>
+            reportShuffleMapping(appShuffleId, "", id, FetchStatus.UNAVAILABLE))
+        }
+      }
+    }
+  }
+
+  private def fetchStatus(shuffleId: Int): FetchStatus = {
+    if (!commitManager.isStageEnd(shuffleId)) FetchStatus.PENDING
+    else if (commitManager.isFinalCommitDataLost(shuffleId)) FetchStatus.SHUFFLE_DATA_LOST
+    else FetchStatus.AVAILABLE
+  }
+
+  private def reportStageEnd(shuffleId: Int): Unit = {
+    if (shuffleMappingListener == null) return
+    if (!conf.clientStageRerunEnabled) {
+      if (appShuffleDeterminateMap.containsKey(shuffleId) &&
+        !failedIntegrityShuffles.containsKey(shuffleId)) {
+        reportShuffleMapping(shuffleId, "", shuffleId, fetchStatus(shuffleId))
+      }
+    } else {
+      for {
+        appShuffleId <- Option(celebornShuffleIdToAppShuffleIdMap.get(shuffleId))
+        shuffleIds <- Option(shuffleIdMapping.get(appShuffleId))
+      } {
+        shuffleIds.synchronized {
+          if (integrityFailure(shuffleIds).isEmpty &&
+            shuffleIds.valuesIterator.contains((shuffleId, true))) {
+            reportShuffleMapping(appShuffleId, "", shuffleId, fetchStatus(shuffleId))
+          }
+        }
+      }
+    }
+  }
+
+  private[client] def reportReducerFileGroupResponse(
+      shuffleId: Int,
+      info: ShuffleCommittedInfo,
+      sequence: Long,
+      dataLost: Boolean): Unit = {
+    if (shuffleMappingListener == null) return
+    info.synchronized {
+      if (sequence > info.lastAcceptedReducerResponseSequence &&
+        (commitManager.committedPartitionInfo.get(shuffleId) eq info)) {
+        info.lastAcceptedReducerResponseSequence = sequence
+        if (info.reportedReducerDataLost != dataLost) {
+          info.reportedReducerDataLost = dataLost
+          val appId =
+            if (conf.clientStageRerunEnabled) {
+              Option(celebornShuffleIdToAppShuffleIdMap.get(shuffleId)).map(_.intValue())
+            } else {
+              if (appShuffleDeterminateMap.containsKey(shuffleId)) Some(shuffleId) else None
+            }
+          appId.foreach { id =>
+            val status = if (dataLost) FetchStatus.SHUFFLE_DATA_LOST else FetchStatus.AVAILABLE
+            reportShuffleMapping(id, "", shuffleId, status, fromReducerResponse = true)
+          }
+        }
+      }
+    }
+  }
+
+  private def reportShuffleMapping(
+      appShuffleId: Int,
+      appShuffleIdentifier: String,
+      shuffleId: Int,
+      status: FetchStatus,
+      fromReducerResponse: Boolean = false): Unit = {
+    val listener = shuffleMappingListener
+    if (listener != null) {
+      try {
+        if (fromReducerResponse) {
+          listener.onReducerFileGroupResponse(appShuffleId, shuffleId, status)
+        } else {
+          listener.onShuffleMapped(appShuffleId, appShuffleIdentifier, shuffleId, status)
+        }
+      } catch {
+        case NonFatal(e) => logWarning(s"Failed to report shuffle mapping for $appShuffleId", e)
+      }
+    }
+  }
+
+  @volatile private var shuffleAssignmentListener: Option[ShuffleAssignmentListener] = None
+  def registerShuffleAssignmentListener(listener: ShuffleAssignmentListener): Unit = {
+    shuffleAssignmentListener = Some(listener)
+  }
+
+  @volatile private var shuffleCommitListener: Option[ShuffleCommitListener] = None
+  def registerShuffleCommitListener(listener: ShuffleCommitListener): Unit = {
+    shuffleCommitListener = Some(listener)
+  }
+
+  @volatile private var partitionReviveListener: Option[PartitionReviveListener] = None
+  def registerPartitionReviveListener(listener: PartitionReviveListener): Unit = {
+    partitionReviveListener = Some(listener)
+  }
+
   // Initialize at the end of LifecycleManager construction.
   initialize()
 
@@ -2050,6 +2574,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
    */
   override def stop(): Unit = {
     heartbeater.stop()
+    clientSource.foreach(_.stop())
     super.stop()
   }
 
@@ -2067,7 +2592,8 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         .asScala
         .keys
         .filter(!commitManager.isStageEnd(_))
-        .flatMap(shuffleId => Option(celebornShuffleIdToAppShuffleIdMap.get(shuffleId)))
+        .flatMap(shuffleId =>
+          Option(celebornShuffleIdToAppShuffleIdMap.get(shuffleId)).map(_.intValue()))
         .toSet
         .foreach((shuffleId: Int) => c.accept(shuffleId, reason))
     case _ =>
@@ -2078,6 +2604,13 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       response: GetReducerFileGroupResponse): Option[Array[Byte]] = {
     broadcastGetReducerFileGroupResponseCallback match {
       case Some(c) => Option(c.apply(shuffleId, response))
+      case _ => None
+    }
+  }
+
+  def cachedBroadcastGetReducerFileGroupResponse(shuffleId: Int): Option[Array[Byte]] = {
+    cachedBroadcastGetReducerFileGroupResponseCallback match {
+      case Some(c) => Option(c.apply(shuffleId))
       case _ => None
     }
   }

@@ -63,12 +63,19 @@ class NettyRpcEnv(
 
   // Visible for tests
   private[netty] val transportContext =
-    new TransportContext(
-      transportConf,
-      new NettyRpcHandler(dispatcher, this),
-      false,
-      false,
-      config.source.orNull)
+    try {
+      new TransportContext(
+        transportConf,
+        new NettyRpcHandler(dispatcher, this),
+        false,
+        false,
+        config.source.orNull)
+    } catch {
+      case e: Throwable if NonFatal(e) || e.isInstanceOf[LinkageError] =>
+        Utils.tryLogNonFatalError { dispatcher.stop() }
+        Utils.tryLogNonFatalError { _rpcSource.destroy() }
+        throw e
+    }
 
   private def createClientBootstraps(): java.util.List[TransportClientBootstrap] = {
     val bootstrapOpt = securityContext.flatMap(_.clientSaslContext.map { clientSaslContext =>
@@ -90,7 +97,16 @@ class NettyRpcEnv(
     bootstrapOpt.toList.asJava
   }
 
-  val clientFactory = transportContext.createClientFactory(createClientBootstraps())
+  val clientFactory =
+    try {
+      transportContext.createClientFactory(createClientBootstraps())
+    } catch {
+      case e: Throwable if NonFatal(e) || e.isInstanceOf[LinkageError] =>
+        Utils.tryLogNonFatalError { transportContext.close() }
+        Utils.tryLogNonFatalError { dispatcher.stop() }
+        Utils.tryLogNonFatalError { _rpcSource.destroy() }
+        throw e
+    }
 
   private val timeoutScheduler =
     ThreadUtils.newDaemonSingleThreadScheduledExecutor("celeborn-netty-rpc-env-timeout-checker")
@@ -104,6 +120,8 @@ class NettyRpcEnv(
   @volatile private var server: TransportServer = _
 
   private val stopped = new AtomicBoolean(false)
+
+  private[netty] def isStopped: Boolean = stopped.get()
 
   /**
    * A map for [[RpcAddress]] and [[Outbox]]. When we are connecting to a remote [[RpcAddress]],
@@ -208,7 +226,9 @@ class NettyRpcEnv(
       if (stopped.get) {
         // It's possible that we put `targetOutbox` after stopping. So we need to clean it.
         outboxes.remove(receiver.address)
-        targetOutbox.stop()
+        val cause = new RpcEnvStoppedException()
+        targetOutbox.stop(cause)
+        message.onFailure(cause)
       } else {
         targetOutbox.send(message)
       }
@@ -220,7 +240,7 @@ class NettyRpcEnv(
     if (remoteAddr == address) {
       // Message to a local RPC endpoint.
       try {
-        dispatcher.postOneWayMessage(message)
+        dispatcher.postOneWayMessage(message, RpcMessageOrigin.local())
       } catch {
         case e: RpcEnvStoppedException => logDebug(e.getMessage)
       }
@@ -336,7 +356,7 @@ class NettyRpcEnv(
     while (iter.hasNext()) {
       val outbox = iter.next()
       outboxes.remove(outbox.address)
-      outbox.stop()
+      outbox.stop(new RpcEnvStoppedException())
     }
     if (timeoutScheduler != null) {
       timeoutScheduler.shutdownNow()
@@ -598,6 +618,8 @@ private[celeborn] class NettyRpcHandler(
     dispatcher: Dispatcher,
     nettyEnv: NettyRpcEnv) extends BaseMessageHandler with Logging {
 
+  private val remoteOrigin = RpcMessageOrigin.remote(nettyEnv)
+
   // A variable to track the remote RpcEnv addresses of all clients
   private val remoteAddresses = JavaUtils.newConcurrentHashMap[RpcAddress, RpcAddress]()
 
@@ -607,7 +629,7 @@ private[celeborn] class NettyRpcHandler(
     try {
       val message = requestMessage.body().nioByteBuffer()
       val messageToDispatch = internalReceive(client, message)
-      dispatcher.postOneWayMessage(messageToDispatch)
+      dispatcher.postOneWayMessage(messageToDispatch, remoteOrigin)
     } catch {
       case e: Exception =>
         logError("Error while invoking NettyRpcHandler#receive() for one-way message.", e)
@@ -683,7 +705,12 @@ private[celeborn] class NettyRpcHandler(
     val addr = client.getChannel.remoteAddress().asInstanceOf[InetSocketAddress]
     if (addr != null) {
       val clientAddr = RpcAddress(addr.getHostString, addr.getPort)
-      nettyEnv.removeOutbox(clientAddr)
+      // When a follower master rejected the registration bootstrap, the Outbox's connect task
+      // fails the pending messages with the MasterNotLeaderException, so the caller can follow
+      // the redirect instead of seeing OutboxStoppedException.
+      if (!client.isRejectedByFollower) {
+        nettyEnv.removeOutbox(clientAddr)
+      }
       dispatcher.postToAll(RemoteProcessDisconnected(clientAddr))
       val remoteEnvAddress = remoteAddresses.remove(clientAddr)
       // If the remove RpcEnv listens to some address, we should also  fire a

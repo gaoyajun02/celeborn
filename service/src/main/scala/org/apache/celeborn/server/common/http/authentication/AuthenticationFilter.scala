@@ -30,6 +30,7 @@ import org.apache.celeborn.common.authentication.HttpAuthSchemes
 import org.apache.celeborn.common.authentication.HttpAuthSchemes.HttpAuthScheme
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.server.common.Service
+import org.apache.celeborn.server.common.http.HttpAuthUtils
 import org.apache.celeborn.server.common.http.HttpAuthUtils.AUTHORIZATION_HEADER
 import org.apache.celeborn.server.common.http.RestAuditLogger
 
@@ -113,6 +114,11 @@ class AuthenticationFilter(conf: CelebornConf, serviceName: String) extends Filt
 
   override def init(filterConfig: FilterConfig): Unit = {
     initAuthHandlers()
+    if (authSchemes.nonEmpty && authSchemeHandlers.isEmpty) {
+      throw new ServletException(
+        s"No authentication handler registered for the configured schemes" +
+          s" ${authSchemes.mkString(", ")}, refusing to serve requests without authentication")
+    }
   }
 
   private[celeborn] def getMatchedHandler(authorization: String): Option[AuthenticationHandler] = {
@@ -157,14 +163,33 @@ class AuthenticationFilter(conf: CelebornConf, serviceName: String) extends Filt
     try {
       if (matchedHandler == null) {
         logDebug(s"No auth scheme matched for url: ${httpRequest.getRequestURL}")
-        httpResponse.setStatus(HttpServletResponse.SC_UNAUTHORIZED)
-        httpResponse.sendError(
-          HttpServletResponse.SC_UNAUTHORIZED,
-          s"No auth scheme matched for $authorization")
+        if (authorization == null || authorization.isEmpty) {
+          // First request with no Authorization header. Send WWW-Authenticate
+          // challenge(s) to initiate auth handshake (e.g. SPNEGO/Kerberos
+          // requires a 401+WWW-Authenticate to start the handshake).
+          authSchemeHandlers.keys.foreach { scheme =>
+            httpResponse.addHeader(
+              HttpAuthUtils.WWW_AUTHENTICATE_HEADER,
+              HttpAuthUtils.challengeHeaderValue(scheme))
+          }
+          httpResponse.setStatus(HttpServletResponse.SC_UNAUTHORIZED)
+          httpResponse.setContentType("text/html;charset=iso-8859-1")
+          httpResponse.getWriter.write(
+            "<html><body><h2>HTTP ERROR 401 Unauthorized</h2></body></html>")
+          httpResponse.getWriter.flush
+        } else {
+          httpResponse.sendError(
+            HttpServletResponse.SC_UNAUTHORIZED,
+            s"No auth scheme matched for $authorization")
+        }
       } else {
         HTTP_AUTH_TYPE.set(matchedHandler.authScheme.toString)
-        HTTP_CLIENT_IDENTIFIER.set(matchedHandler.authenticate(httpRequest, httpResponse))
-        doFilter(filterChain, httpRequest, httpResponse)
+        val authenticatedUser = matchedHandler.authenticate(httpRequest, httpResponse)
+        HTTP_CLIENT_IDENTIFIER.set(authenticatedUser)
+        // The handler owns the response until authentication completes.
+        if (authenticatedUser != null) {
+          doFilter(filterChain, httpRequest, httpResponse)
+        }
       }
     } catch {
       case e: AuthenticationException =>
@@ -221,7 +246,7 @@ class AuthenticationFilter(conf: CelebornConf, serviceName: String) extends Filt
 }
 
 object AuthenticationFilter {
-  private val BYPASS_DEFAULT_API_PATHS = Set("/openapi.json", "/openapi.yaml")
+  private val BYPASS_DEFAULT_API_PATHS = Set("/healthz", "/openapi.json", "/openapi.yaml")
 
   final val HTTP_CLIENT_IP_ADDRESS = new ThreadLocal[String]() {
     override protected def initialValue: String = null

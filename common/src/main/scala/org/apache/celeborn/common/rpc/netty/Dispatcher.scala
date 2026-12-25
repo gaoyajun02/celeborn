@@ -153,10 +153,10 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
   }
 
   /** Posts a one-way message. */
-  def postOneWayMessage(message: RequestMessage): Unit = {
+  def postOneWayMessage(message: RequestMessage, origin: RpcMessageOrigin): Unit = {
     postMessage(
       message.receiver.name,
-      OneWayMessage(message.senderAddress, message.content),
+      OneWayMessage(message.senderAddress, message.content, origin),
       e => throw e)
   }
 
@@ -171,9 +171,7 @@ private[celeborn] class Dispatcher(nettyEnv: NettyRpcEnv, rpcSource: RpcSource) 
       endpointName: String,
       message: InboxMessage,
       callbackIfStopped: Exception => Unit): Unit = {
-    val data = synchronized {
-      endpoints.get(endpointName)
-    }
+    val data = endpoints.get(endpointName)
     if (data != null) {
       data.inbox.waitOnFull()
     }

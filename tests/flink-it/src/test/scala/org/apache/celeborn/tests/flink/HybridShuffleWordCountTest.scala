@@ -27,7 +27,9 @@ import org.apache.flink.runtime.jobgraph.JobType
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment
 import org.apache.flink.streaming.api.graph.StreamingJobGraphGenerator
 import org.scalatest.BeforeAndAfterAll
+import org.scalatest.concurrent.Eventually._
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.time.SpanSugar._
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.internal.Logging
@@ -37,6 +39,7 @@ import org.apache.celeborn.service.deploy.worker.Worker
 class HybridShuffleWordCountTest extends AnyFunSuite with Logging with MiniClusterFeature
   with BeforeAndAfterAll {
   var workers: collection.Set[Worker] = null
+  var port = 0
 
   val NUM_PARALLELISM = 8
 
@@ -46,11 +49,9 @@ class HybridShuffleWordCountTest extends AnyFunSuite with Logging with MiniClust
 
   override def beforeAll(): Unit = {
     logInfo("test initialized , setup celeborn mini cluster")
-    val masterConf = Map(
-      "celeborn.master.host" -> "localhost",
-      "celeborn.master.port" -> "9097")
-    val workerConf = Map("celeborn.master.endpoints" -> "localhost:9097")
-    workers = setupMiniClusterWithRandomPorts(masterConf, workerConf)._2
+    val (m, w) = setupMiniClusterWithRandomPorts()
+    workers = w
+    port = m.conf.get(CelebornConf.MASTER_PORT)
   }
 
   override def afterAll(): Unit = {
@@ -99,7 +100,7 @@ class HybridShuffleWordCountTest extends AnyFunSuite with Logging with MiniClust
     configuration.setString(
       "taskmanager.network.hybrid-shuffle.external-remote-tier-factory.class",
       "org.apache.celeborn.plugin.flink.tiered.CelebornTierFactory")
-    configuration.setString("celeborn.master.endpoints", "localhost:9097")
+    configuration.setString(CelebornConf.MASTER_ENDPOINTS.key, s"localhost:$port")
     if (integrityCheckEnabled) {
       configuration.setString(CelebornConf.CLIENT_SHUFFLE_INTEGRITY_CHECK_ENABLED.key, "true")
     }
@@ -140,7 +141,7 @@ class HybridShuffleWordCountTest extends AnyFunSuite with Logging with MiniClust
     configuration.setString(
       "taskmanager.network.hybrid-shuffle.external-remote-tier-factory.class",
       "org.apache.celeborn.plugin.flink.tiered.CelebornTierFactory")
-    configuration.setString("celeborn.master.endpoints", "localhost:9097")
+    configuration.setString(CelebornConf.MASTER_ENDPOINTS.key, s"localhost:$port")
     if (integrityCheckEnabled) {
       configuration.setString(CelebornConf.CLIENT_SHUFFLE_INTEGRITY_CHECK_ENABLED.key, "true")
     }
@@ -186,12 +187,18 @@ class HybridShuffleWordCountTest extends AnyFunSuite with Logging with MiniClust
   }
 
   private def checkFlushingFileLength(): Unit = {
-    workers.map(worker => {
-      worker.storageManager.workingDirWriters.values().asScala.map(writers => {
-        writers.forEach((fileName, fileWriter) => {
-          assert(new File(fileName).length() == fileWriter.getDiskFileInfo.getFileLength)
+    // getDiskFileInfo.getFileLength is the logical byte count accounted as data is written, while
+    // the physical file is grown asynchronously by the LocalFlusher. Right after the job finishes
+    // the flusher may not have drained the last buffers yet, so the on-disk length can lag (briefly
+    // even 0). Wait for the flush to catch up before asserting equality instead of reading mid-flush.
+    eventually(timeout(30.seconds), interval(500.milliseconds)) {
+      workers.map(worker => {
+        worker.storageManager.workingDirWriters.values().asScala.map(writers => {
+          writers.forEach((fileName, fileWriter) => {
+            assert(new File(fileName).length() == fileWriter.getDiskFileInfo.getFileLength)
+          })
         })
       })
-    })
+    }
   }
 }

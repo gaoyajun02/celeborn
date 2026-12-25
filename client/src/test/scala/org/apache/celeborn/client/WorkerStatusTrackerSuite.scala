@@ -27,6 +27,7 @@ import scala.collection.mutable.ArrayBuffer
 import org.junit.Assert
 
 import org.apache.celeborn.CelebornFunSuite
+import org.apache.celeborn.client.LifecycleManager.ShuffleFailedWorkers
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.CelebornConf.{CLIENT_EXCLUDED_WORKER_EXPIRE_TIMEOUT, CLIENT_SHUFFLE_DYNAMIC_RESOURCE_ENABLED}
 import org.apache.celeborn.common.meta.WorkerInfo
@@ -34,6 +35,31 @@ import org.apache.celeborn.common.protocol.message.ControlMessages.HeartbeatFrom
 import org.apache.celeborn.common.protocol.message.StatusCode
 
 class WorkerStatusTrackerSuite extends CelebornFunSuite {
+  test("maintain endpoint-ready worker pool") {
+    val statusTracker = new WorkerStatusTracker(new CelebornConf(), null)
+    val worker1 = mock("host1")
+    val worker2 = mock("host2")
+    val worker3 = mock("host3")
+
+    statusTracker.addEndpointReadyWorkers(Set(worker1, worker2))
+    assert(statusTracker.endpointReadyWorkers == Set(worker1, worker2))
+
+    val replacementWorker2 = mock("host2")
+    statusTracker.addEndpointReadyWorkers(Set(replacementWorker2, worker3))
+    assert(statusTracker.endpointReadyWorkers == Set(worker1, worker2, worker3))
+    // Keep the existing WorkerInfo instance because it owns the client-local RPC endpoint.
+    assert(statusTracker.endpointReadyWorkers.find(_ == worker2).get eq worker2)
+
+    statusTracker.removeEndpointReadyWorkers(Set(worker1))
+    assert(statusTracker.endpointReadyWorkers == Set(worker2, worker3))
+
+    statusTracker.excludedWorkers.put(
+      worker1,
+      (StatusCode.WORKER_EXCLUDED, System.currentTimeMillis()))
+    statusTracker.addEndpointReadyWorkers(Set(worker1))
+    assert(statusTracker.endpointReadyWorkers == Set(worker2, worker3))
+  }
+
   test("handleHeartbeatResponse without availableWorkers") {
     val celebornConf = new CelebornConf()
     celebornConf.set(CLIENT_EXCLUDED_WORKER_EXPIRE_TIMEOUT, 2000L)
@@ -157,6 +183,36 @@ class WorkerStatusTrackerSuite extends CelebornFunSuite {
       "ConcurrentModificationException should not occur with thread-safe set",
       0,
       errors.get())
+  }
+
+  test("recordWorkerFailure updates client worker-excluded gauge") {
+    val celebornConf = new CelebornConf()
+    // Wire a bare WorkerStatusTracker + CelebornClientSource exactly like LifecycleManager does
+    // for the excluded-workers gauge, without standing up an RpcEnv or background threads.
+    val statusTracker = new WorkerStatusTracker(celebornConf, null)
+    val source = new CelebornClientSource(celebornConf)
+    source.addGauge(CelebornClientSource.EXCLUDED_WORKER_COUNT) { () =>
+      statusTracker.excludedWorkers.size
+    }
+    try {
+      val failed = new ShuffleFailedWorkers()
+      val now = System.currentTimeMillis()
+      failed.put(mock("host1"), (StatusCode.WORKER_UNRESPONSIVE, now))
+      failed.put(mock("host2"), (StatusCode.WORKER_UNRESPONSIVE, now))
+      statusTracker.recordWorkerFailure(failed)
+
+      Assert.assertEquals(
+        2L,
+        source.getMetricsSnapshot()(CelebornClientSource.EXCLUDED_WORKER_COUNT).value)
+
+      // re-recording already-excluded workers does not change the gauge
+      statusTracker.recordWorkerFailure(failed)
+      Assert.assertEquals(
+        2L,
+        source.getMetricsSnapshot()(CelebornClientSource.EXCLUDED_WORKER_COUNT).value)
+    } finally {
+      source.stop()
+    }
   }
 
   private def buildResponse(

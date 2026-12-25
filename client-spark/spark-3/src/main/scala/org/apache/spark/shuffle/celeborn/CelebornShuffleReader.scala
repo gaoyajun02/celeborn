@@ -18,8 +18,8 @@
 package org.apache.spark.shuffle.celeborn
 
 import java.io.IOException
-import java.util.{ArrayList => JArrayList, HashMap => JHashMap, Map => JMap, Set => JSet}
-import java.util.concurrent.{ConcurrentHashMap, ThreadPoolExecutor, TimeoutException, TimeUnit}
+import java.util.{ArrayList => JArrayList, HashMap => JHashMap, HashSet => JHashSet, Map => JMap, Optional, Set => JSet}
+import java.util.concurrent.{ConcurrentHashMap, ExecutionException, ThreadPoolExecutor, TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
 import java.util.function.BiFunction
 
@@ -40,6 +40,7 @@ import org.apache.spark.util.collection.ExternalSorter
 import org.apache.celeborn.client.{ClientUtils, ShuffleClient}
 import org.apache.celeborn.client.ShuffleClientImpl.ReduceFileGroups
 import org.apache.celeborn.client.read.{CelebornInputStream, MetricsCallback}
+import org.apache.celeborn.client.security.CryptoHandler
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.exception.{CelebornBroadcastException, CelebornIOException, CelebornRuntimeException, PartitionUnRetryAbleException}
 import org.apache.celeborn.common.network.client.TransportClient
@@ -47,7 +48,7 @@ import org.apache.celeborn.common.network.protocol.TransportMessage
 import org.apache.celeborn.common.protocol._
 import org.apache.celeborn.common.protocol.message.{ControlMessages, StatusCode}
 import org.apache.celeborn.common.protocol.message.ControlMessages.GetReducerFileGroupResponse
-import org.apache.celeborn.common.util.{JavaUtils, ThreadUtils, Utils}
+import org.apache.celeborn.common.util.{ExceptionUtils, JavaUtils, ThreadUtils, Utils}
 
 class CelebornShuffleReader[K, C](
     handle: CelebornShuffleHandle[K, _, C],
@@ -59,7 +60,8 @@ class CelebornShuffleReader[K, C](
     conf: CelebornConf,
     metrics: ShuffleReadMetricsReporter,
     shuffleIdTracker: ExecutorShuffleIdTracker,
-    needDecompress: Boolean)
+    needDecompress: Boolean,
+    cryptoHandler: Optional[CryptoHandler])
   extends ShuffleReader[K, C] with Logging {
 
   def this(
@@ -81,7 +83,31 @@ class CelebornShuffleReader[K, C](
     conf,
     metrics,
     shuffleIdTracker,
-    true)
+    true,
+    Optional.empty())
+
+  def this(
+      handle: CelebornShuffleHandle[K, _, C],
+      startPartition: Int,
+      endPartition: Int,
+      startMapIndex: Int,
+      endMapIndex: Int,
+      context: TaskContext,
+      conf: CelebornConf,
+      metrics: ShuffleReadMetricsReporter,
+      shuffleIdTracker: ExecutorShuffleIdTracker,
+      cryptoHandler: Optional[CryptoHandler]) = this(
+    handle,
+    startPartition,
+    endPartition,
+    startMapIndex,
+    endMapIndex,
+    context,
+    conf,
+    metrics,
+    shuffleIdTracker,
+    true,
+    cryptoHandler)
 
   private val dep = handle.dependency
 
@@ -92,7 +118,8 @@ class CelebornShuffleReader[K, C](
     handle.lifecycleManagerPort,
     conf,
     handle.userIdentifier,
-    handle.extension)
+    handle.extension,
+    cryptoHandler)
 
   private val exceptionRef = new AtomicReference[IOException]
   private val stageRerunEnabled = handle.stageRerunEnabled
@@ -209,27 +236,31 @@ class CelebornShuffleReader[K, C](
     val parallelClientCreationEnabled = conf.batchOpenStreamParallelClientCreationEnabled
     val locationsByHostPort =
       new mutable.LinkedHashMap[String, JArrayList[PartitionLocation]]()
+    val attemptedClientHostPorts = new JHashSet[String]()
 
     def makeOpenStreamList(locations: JSet[PartitionLocation]): Unit = {
       locations.asScala.foreach { location =>
         partCnt += 1
         val hostPort = location.hostAndFetchPort
         if (!workerRequestMap.containsKey(hostPort)) {
-          try {
-            val client = shuffleClient.getDataClientFactory().createClient(
-              location.getHost,
-              location.getFetchPort)
+          CelebornShuffleReader.tryCreateClientOncePerEndpoint(
+            location,
+            attemptedClientHostPorts,
+            loc =>
+              shuffleClient.getDataClientFactory().createClient(
+                loc.getHost,
+                loc.getFetchPort),
+            ex => {
+              shuffleClient.excludeFailedFetchLocation(hostPort, ex)
+              logWarning(
+                s"Failed to create client for $shuffleKey-${location.getId} from host: ${hostPort}. " +
+                  s"Shuffle reader will try its replica if exists.")
+            }).foreach { client =>
             val pbOpenStreamList = PbOpenStreamList.newBuilder()
             pbOpenStreamList.setShuffleKey(shuffleKey)
             workerRequestMap.put(
               hostPort,
               (client, new JArrayList[PartitionLocation], pbOpenStreamList))
-          } catch {
-            case ex: Exception =>
-              shuffleClient.excludeFailedFetchLocation(hostPort, ex)
-              logWarning(
-                s"Failed to create client for $shuffleKey-${location.getId} from host: ${hostPort}. " +
-                  s"Shuffle reader will try its replica if exists.")
           }
         }
         workerRequestMap.get(hostPort) match {
@@ -260,17 +291,22 @@ class CelebornShuffleReader[K, C](
       if (fileGroups.partitionGroups.containsKey(partitionId)) {
         // CELEBORN-2032. For the first time of open stream and
         // attemptNumber % 2 = 1, we should read the replica data first.
-        val originLocations = fileGroups.partitionGroups.get(partitionId)
-        val hasReplicate = pushReplicateEnabled &&
-          originLocations.asScala.exists(p => p != null && p.hasPeer)
-        var locations =
-          if (preferReplicaRead && hasReplicate) {
-            originLocations.asScala.map { p =>
-              if (p != null && p.hasPeer) p.getPeer else p
-            }.asJava
-          } else {
-            originLocations
-          }
+        // Note: when splitSkewPartitionWithoutMapRange is enabled, the chunk range is
+        // computed against a single physical location (primary or replica) based on the
+        // byte offsets recorded by that location's own flush. Since primary and replica
+        // don't guarantee identical chunk offsets, switching which replica is read across
+        // task attempts (retries/speculation) can make splitSkewedPartitionLocations resolve
+        // a different physical chunk range for the same logical sub-partition, causing
+        // CRC/byte-count mismatches on retry. So we skip the replica preference in that case
+        // and always stick with the primary (or previously chosen) location.
+        // CELEBORN-2183. Likewise, open the stream on the peer of a worker that is excluded
+        // after a fetch failure, instead of connecting to the excluded worker again.
+        var locations = CelebornShuffleReader.selectReadLocations(
+          fileGroups.partitionGroups.get(partitionId),
+          pushReplicateEnabled,
+          splitSkewPartitionWithoutMapRange,
+          preferReplicaRead,
+          shuffleClient)
 
         if (splitSkewPartitionWithoutMapRange) {
           val partitionLocation2ChunkRange = CelebornPartitionUtil.splitSkewedPartitionLocations(
@@ -383,6 +419,19 @@ class CelebornShuffleReader[K, C](
         } else null
       if (exceptionRef.get() == null) {
         try {
+          // Chunk boundaries can leave an AQE child empty even though its parent has files.
+          // Its zero report is still required to complete the parent's integrity validation.
+          if (splitSkewPartitionWithoutMapRange && locationList.isEmpty &&
+            conf.clientShuffleIntegrityCheckEnabled &&
+            !fileGroups.partitionGroups.get(partitionId).isEmpty) {
+            shuffleClient.readReducerPartitionEnd(
+              shuffleId,
+              partitionId,
+              startMapIndex,
+              endMapIndex,
+              0,
+              0L)
+          }
           val inputStream = shuffleClient.readPartition(
             shuffleId,
             handle.shuffleId,
@@ -600,6 +649,86 @@ class CelebornShuffleReader[K, C](
 object CelebornShuffleReader {
   var streamCreatorPool: ThreadPoolExecutor = null
 
+  /**
+   * Chooses the locations of a partition to open streams on: the peers of replicated locations for
+   * a task attempt that prefers the replica (CELEBORN-2032) or when a location's worker is excluded
+   * after a fetch failure (CELEBORN-2183), and the original locations otherwise. Skew partitions
+   * read without a map range always keep the original locations.
+   */
+  @VisibleForTesting
+  private[celeborn] def selectReadLocations(
+      originLocations: JSet[PartitionLocation],
+      pushReplicateEnabled: Boolean,
+      splitSkewPartitionWithoutMapRange: Boolean,
+      preferReplicaRead: Boolean,
+      shuffleClient: ShuffleClient): JSet[PartitionLocation] = {
+    val hasReplicate = pushReplicateEnabled &&
+      originLocations.asScala.exists(p => p != null && p.hasPeer)
+    val shouldSkip = (p: PartitionLocation) => shuffleClient.shouldSkipFetchLocation(p)
+    val preferPeer = preferReplicaRead || (shuffleClient.hasFetchExcludedWorkers &&
+      originLocations.asScala.exists(p => p != null && p.hasPeer && shouldSkip(p)))
+    if (hasReplicate && !splitSkewPartitionWithoutMapRange && preferPeer) {
+      originLocations.asScala.map(p => chooseReadLocation(p, preferReplicaRead, shouldSkip)).asJava
+    } else {
+      originLocations
+    }
+  }
+
+  /**
+   * Chooses which copy of a replicated location to open a stream on. A task attempt with
+   * `preferReplica` starts from the peer (CELEBORN-2032). If the chosen worker is excluded after a
+   * fetch failure, use its peer instead: CelebornInputStream would not read from the excluded
+   * worker anyway, and connecting to it again costs every task the full connection retry budget.
+   */
+  @VisibleForTesting
+  private[celeborn] def chooseReadLocation(
+      location: PartitionLocation,
+      preferReplica: Boolean,
+      shouldSkip: PartitionLocation => Boolean): PartitionLocation = {
+    if (location == null || !location.hasPeer) {
+      location
+    } else {
+      val preferred = if (preferReplica) location.getPeer else location
+      if (preferred.hasPeer && shouldSkip(preferred)) preferred.getPeer else preferred
+    }
+  }
+
+  @VisibleForTesting
+  private[celeborn] def tryCreateClient(
+      location: PartitionLocation,
+      createClient: PartitionLocation => TransportClient,
+      onClientCreateFailure: Exception => Unit): Option[TransportClient] = {
+    if (Thread.currentThread().isInterrupted) {
+      throw new InterruptedException("Client creation interrupted")
+    }
+    try {
+      Some(createClient(location))
+    } catch {
+      case ex: Exception =>
+        val interruptedException = ExceptionUtils.findInterruptedException(ex)
+        if (interruptedException != null) {
+          Thread.currentThread().interrupt()
+          throw interruptedException
+        } else {
+          onClientCreateFailure(ex)
+          None
+        }
+    }
+  }
+
+  @VisibleForTesting
+  private[celeborn] def tryCreateClientOncePerEndpoint(
+      location: PartitionLocation,
+      attemptedClientHostPorts: JSet[String],
+      createClient: PartitionLocation => TransportClient,
+      onClientCreateFailure: Exception => Unit): Option[TransportClient] = {
+    if (attemptedClientHostPorts.add(location.hostAndFetchPort)) {
+      tryCreateClient(location, createClient, onClientCreateFailure)
+    } else {
+      None
+    }
+  }
+
   @VisibleForTesting
   private[celeborn] def createClientsInParallel(
       locationsByHostPort: Seq[(String, Seq[PartitionLocation])],
@@ -611,19 +740,12 @@ object CelebornShuffleReader {
     val futures = locationsByHostPort.map { case (hostPort, locations) =>
       streamCreatorPool.submit(new Runnable {
         override def run(): Unit = {
-          val locationsIterator = locations.iterator
-          var clientCreated = false
-          while (!clientCreated && locationsIterator.hasNext) {
-            val location = locationsIterator.next()
-            try {
-              clientsByHostPort.put(hostPort, createClient(location))
-              clientCreated = true
-            } catch {
-              case ex: InterruptedException =>
-                Thread.currentThread().interrupt()
-                throw ex
-              case ex: Exception =>
-                onClientCreateFailure(hostPort, location, ex)
+          locations.headOption.foreach { location =>
+            tryCreateClient(
+              location,
+              createClient,
+              ex => onClientCreateFailure(hostPort, location, ex)).foreach { client =>
+              clientsByHostPort.put(hostPort, client)
             }
           }
         }
@@ -636,6 +758,13 @@ object CelebornShuffleReader {
     } catch {
       case ex: InterruptedException =>
         Thread.currentThread().interrupt()
+        throw ex
+      case ex: ExecutionException =>
+        val interruptedException = ExceptionUtils.findInterruptedException(ex)
+        if (interruptedException != null) {
+          Thread.currentThread().interrupt()
+          throw interruptedException
+        }
         throw ex
     } finally {
       if (!waitCompleted) {

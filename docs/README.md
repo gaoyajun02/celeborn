@@ -84,7 +84,7 @@ WorkerRef: null
 
 ## Start Spark with Celeborn
 #### Copy Celeborn Client to Spark's jars
-Celeborn release binary contains clients for Spark 2.x and Spark 3.x, copy the corresponding client jar into Spark's
+Celeborn release binary contains clients for Spark 3.x and Spark 4.x, copy the corresponding client jar into Spark's
 `jars/` directory:
 ```shell
 cp $CELEBORN_HOME/spark/celeborn-client-spark-<spark.major.version>-shaded_<scala.binary.version>-<celeborn.version>.jar $SPARK_HOME/jars/
@@ -122,7 +122,7 @@ INFO [async-reply] Controller: CommitFiles for local-1690000152711-0 success wit
 **Important: Only Flink batch jobs are supported for now.**
 
 #### Copy Celeborn Client to Flink's lib
-Celeborn release binary contains clients for Flink 1.18.x, Flink 1.19.x, Flink 1.20.x, Flink 2.0.x, Flink 2.1.x, Flink 2.2.x, copy the corresponding client jar into Flink's
+Celeborn release binary contains clients for Flink 1.18.x, Flink 1.19.x, Flink 1.20.x, Flink 2.0.x, Flink 2.1.x, Flink 2.2.x, Flink 2.3.x, copy the corresponding client jar into Flink's
 `lib/` directory:
 ```shell
 cp $CELEBORN_HOME/flink/celeborn-client-flink-<flink.version>-shaded_<scala.binary.version>-<celeborn.version>.jar $FLINK_HOME/lib/
@@ -136,7 +136,7 @@ cd $FLINK_HOME
 vi conf/flink-conf.yaml
 ```
 
-- Flink 1.19.x, Flink 1.20.x, Flink 2.0.x, Flink 2.1.x, Flink 2.2.x
+- Flink 1.19.x, Flink 1.20.x, Flink 2.0.x, Flink 2.1.x, Flink 2.2.x, Flink 2.3.x
 ```shell
 cd $FLINK_HOME
 vi conf/config.yaml
@@ -144,7 +144,7 @@ vi conf/config.yaml
 
 Choose one of flink integration strategies and add the following configuration:
 
-**(Support Flink 1.16 and above versions) Flink Remote Shuffle Service Config**
+**(Support Flink 1.18 and above versions) Flink Remote Shuffle Service Config**
 ```properties
 shuffle-service-factory.class: org.apache.celeborn.plugin.flink.RemoteShuffleServiceFactory
 execution.batch-shuffle-mode: ALL_EXCHANGES_BLOCKING

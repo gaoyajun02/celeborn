@@ -51,6 +51,7 @@ import org.apache.celeborn.client.ShuffleClient;
 import org.apache.celeborn.client.write.DataPusher;
 import org.apache.celeborn.client.write.PushTask;
 import org.apache.celeborn.common.CelebornConf;
+import org.apache.celeborn.common.protocol.message.ControlMessages.MapperMetrics;
 import org.apache.celeborn.common.util.Utils;
 
 @Private
@@ -66,6 +67,7 @@ public class HashBasedShuffleWriter<K, V, C> extends ShuffleWriter<K, V> {
   private final ShuffleDependency<K, V, C> dep;
   private final Partitioner partitioner;
   private final ShuffleWriteMetricsReporter writeMetrics;
+  private final Object bytesWrittenLock = new Object();
   private final int shuffleId;
   private final int mapId;
   private final int encodedAttemptId;
@@ -99,6 +101,9 @@ public class HashBasedShuffleWriter<K, V, C> extends ShuffleWriter<K, V> {
 
   private final boolean unsafeRowFastWrite;
 
+  // Bytes written before compression, for the shuffle compression ratio.
+  private long uncompressedBytesWritten = 0;
+
   // In order to facilitate the writing of unit test code, ShuffleClient needs to be passed in as
   // parameters. By the way, simplify the passed parameters.
   public HashBasedShuffleWriter(
@@ -131,8 +136,10 @@ public class HashBasedShuffleWriter<K, V, C> extends ShuffleWriter<K, V> {
       mapStatusLengths[i] = new LongAdder();
     }
 
-    PUSH_BUFFER_INIT_SIZE = conf.clientPushBufferInitialSize();
     PUSH_BUFFER_MAX_SIZE = conf.clientPushBufferMaxSize();
+    // A full send buffer is swapped with a DataPusher buffer of the max size, so a send buffer
+    // must not start out larger than that.
+    PUSH_BUFFER_INIT_SIZE = Math.min(conf.clientPushBufferInitialSize(), PUSH_BUFFER_MAX_SIZE);
 
     this.sendBufferPool = sendBufferPool;
     sendBuffers = sendBufferPool.acquireBuffer(numPartitions);
@@ -151,7 +158,7 @@ public class HashBasedShuffleWriter<K, V, C> extends ShuffleWriter<K, V> {
               conf,
               shuffleClient,
               pushTaskQueue,
-              writeMetrics::incBytesWritten,
+              this::incBytesWritten,
               mapStatusLengths);
     } catch (InterruptedException e) {
       TaskInterruptedHelper.throwTaskKillException();
@@ -301,8 +308,9 @@ public class HashBasedShuffleWriter<K, V, C> extends ShuffleWriter<K, V> {
             numPartitions);
     long delta = System.nanoTime() - start;
     mapStatusLengths[partitionId].add(bytesWritten);
-    writeMetrics.incBytesWritten(bytesWritten);
+    incBytesWritten(bytesWritten);
     writeMetrics.incWriteTime(delta);
+    uncompressedBytesWritten += numBytes;
   }
 
   private int getOrUpdateOffset(int partitionId, int serializedRecordSize)
@@ -320,25 +328,28 @@ public class HashBasedShuffleWriter<K, V, C> extends ShuffleWriter<K, V> {
     }
 
     if ((buffer.length - offset) < serializedRecordSize) {
-      flushSendBuffer(partitionId, buffer, offset);
+      sendBuffers[partitionId] = flushSendBuffer(partitionId, buffer, offset);
       updateRecordsWrittenMetrics();
       offset = 0;
     }
     return offset;
   }
 
-  private void flushSendBuffer(int partitionId, byte[] buffer, int size)
+  /** Hands {@code buffer} to the data pusher and returns the buffer to continue writing into. */
+  private byte[] flushSendBuffer(int partitionId, byte[] buffer, int size)
       throws IOException, InterruptedException {
     long start = System.nanoTime();
     if (logger.isDebugEnabled()) logger.debug("Flush buffer, size {}.", Utils.bytesToString(size));
-    dataPusher.addTask(partitionId, buffer, size);
+    byte[] newBuffer = dataPusher.addTaskAndSwapBuffer(partitionId, buffer, size);
     writeMetrics.incWriteTime(System.nanoTime() - start);
+    uncompressedBytesWritten += size;
+    return newBuffer;
   }
 
   protected void closeWrite() throws IOException {
     // merge and push residual data to reduce network traffic
-    // NB: since dataPusher thread have no in-flight data at this point,
-    //     we now push merged data by task thread will not introduce any contention
+    // NB: the dataPusher thread may still have in-flight push tasks at this point, so any state
+    //     shared with it (e.g. the bytes-written metric) must be updated thread-safely.
     for (int i = 0; i < numPartitions; i++) {
       final int size = sendOffsets[i];
       if (size > 0) {
@@ -364,7 +375,8 @@ public class HashBasedShuffleWriter<K, V, C> extends ShuffleWriter<K, V> {
             numMappers,
             numPartitions);
     mapStatusLengths[partitionId].add(bytesWritten);
-    writeMetrics.incBytesWritten(bytesWritten);
+    incBytesWritten(bytesWritten);
+    uncompressedBytesWritten += length;
   }
 
   private void cleanupPusher() throws IOException {
@@ -393,13 +405,31 @@ public class HashBasedShuffleWriter<K, V, C> extends ShuffleWriter<K, V> {
     long waitStartTime = System.nanoTime();
     dataPusher.waitOnTermination();
     sendBufferPool.returnPushTaskQueue(dataPusher.getAndResetIdleQueue());
-    shuffleClient.mapperEnd(shuffleId, mapId, encodedAttemptId, numMappers, numPartitions);
+    shuffleClient.mapperEnd(
+        shuffleId,
+        mapId,
+        encodedAttemptId,
+        numMappers,
+        numPartitions,
+        new MapperMetrics(
+            uncompressedBytesWritten, SparkCommonUtils.sumLongAdders(mapStatusLengths)));
     writeMetrics.incWriteTime(System.nanoTime() - waitStartTime);
 
     BlockManagerId bmId = SparkEnv.get().blockManager().shuffleServerId();
     mapStatus =
         SparkUtils.createMapStatus(
             bmId, SparkUtils.unwrap(mapStatusLengths), taskContext.taskAttemptId());
+  }
+
+  /**
+   * Adds to the bytes-written metric. Called from both the task thread and the {@link
+   * org.apache.celeborn.client.write.DataPusher} thread, while Spark's metric accumulators are not
+   * thread-safe, so updates are serialized to avoid losing increments.
+   */
+  private void incBytesWritten(long bytes) {
+    synchronized (bytesWrittenLock) {
+      writeMetrics.incBytesWritten(bytes);
+    }
   }
 
   private void updateRecordsWrittenMetrics() {

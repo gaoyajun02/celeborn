@@ -117,6 +117,8 @@ enum MessageType {
   READ_REDUCER_PARTITION_END = 94;
   READ_REDUCER_PARTITION_END_RESPONSE = 95;
   REGISTER_APPLICATION_INFO = 96;
+  REQUEST_WORKERS = 97;
+  REQUEST_WORKERS_RESPONSE = 98;
 }
 
 enum StreamType {
@@ -189,6 +191,7 @@ message PbWorkerInfo {
   int32 internalPort = 8;
   string networkLocation = 9;
   int64 nextInterruptionNotice = 10; // Unix timestamp when disruption is expected to be initiated
+  string registrationId = 11;
 }
 
 message PbFileGroup {
@@ -207,6 +210,7 @@ message PbRegisterWorker {
   map<string, PbResourceConsumption> userResourceConsumption = 8;
   int32 internalPort = 10;
   string networkLocation = 11;
+  string registrationId = 12;
 }
 
 message PbMetaRegisterWorkerRequest {
@@ -219,6 +223,7 @@ message PbMetaRegisterWorkerRequest {
   map<string, PbResourceConsumption> userResourceConsumption = 7;
   int32 internalPort = 8;
   string networkLocation = 9;
+  string registrationId = 10;
 }
 
 message PbHeartbeatFromWorker {
@@ -234,6 +239,7 @@ message PbHeartbeatFromWorker {
   map<string, int64> estimatedAppDiskUsage = 10;
   bool highWorkload = 11;
   PbWorkerStatus workerStatus = 12;
+  string registrationId = 13;
 }
 
 message PbMetaWorkerHeartbeatRequest {
@@ -248,6 +254,7 @@ message PbMetaWorkerHeartbeatRequest {
   map<string, int64> estimatedAppDiskUsage = 9; // deprecated
   bool highWorkload = 10;
   PbWorkerStatus workerStatus = 11;
+  string registrationId = 12;
 }
 
 message PbWorkerStatus {
@@ -263,12 +270,14 @@ message PbWorkerStatus {
 
   State state = 1;
   int64 stateStartTime = 2;
+  map<string, double> stats = 3;
 }
 
 message PbHeartbeatFromWorkerResponse {
   repeated string expiredShuffleKeys = 1;
   bool registered = 2;
   WorkerEventType workerEventType = 3;
+  string registrationId = 4;
 }
 
 message PbWorkerEventInfo {
@@ -325,6 +334,16 @@ message PbRequestSlots {
   string tagsExpr = 14;
 }
 
+message PbRequestWorkers {
+  string applicationId = 1;
+  PbUserIdentifier userIdentifier = 2;
+  int32 maxWorkers = 3;
+  string tagsExpr = 4;
+  repeated PbWorkerInfo excludedWorkerSet = 5;
+  bool shouldReplicate = 6;
+  int32 availableStorageTypes = 7;
+}
+
 message PbSlotInfo {
   map<string, int32> slot = 1;
 }
@@ -333,6 +352,11 @@ message PbRequestSlotsResponse {
   int32 status = 1;
   map<string, PbWorkerResource> workerResource = 2;
   map<string, PbPackedWorkerResource> packedWorkerResource = 3;
+}
+
+message PbRequestWorkersResponse {
+  int32 status = 1;
+  repeated PbWorkerInfo workers = 2;
 }
 
 message PbRevivePartitionInfo {
@@ -367,6 +391,15 @@ message PbPartitionSplit {
   PbPartitionLocation oldPartition = 4;
 }
 
+// Extensible per-mapper metrics carried by PbMapperEnd. New mapper-side metrics
+// must be added as fields here instead of top-level fields of PbMapperEnd.
+message PbMapperMetrics {
+  // Bytes pushed before compression/encryption; 0 means not reported.
+  int64 uncompressedBytesWritten = 1;
+  // Bytes pushed after compression/encryption; 0 means not reported.
+  int64 compressedBytesWritten = 2;
+}
+
 message PbMapperEnd {
   int32 shuffleId = 1;
   int32 mapId = 2;
@@ -377,6 +410,7 @@ message PbMapperEnd {
   int32 numPartitions = 7;
   repeated int32 crc32PerPartition = 8;
   repeated int64 bytesWrittenPerPartition = 9;
+  PbMapperMetrics metrics = 10;
 }
 
 message PbLocationPushFailedBatches {
@@ -463,6 +497,11 @@ message PbMetaBatchUnregisterShuffles {
   repeated string shuffleKeys = 1;
 }
 
+message PbBatchHeartbeatRequest {
+  repeated PbMetaWorkerHeartbeatRequest workerHeartbeats = 1;
+  repeated PbMetaAppHeartbeatRequest appHeartbeats = 2;
+}
+
 message PbUnregisterShuffleResponse {
   int32 status = 1;
 }
@@ -501,6 +540,19 @@ message PbHeartbeatFromApplication {
   int64 applicationCount = 9;
   map<string, int64> applicationFallbackCounts = 10;
   PbHeartbeatInfo heartbeatInfo = 11;
+  map<string, PbClientMetric> clientMetrics = 12;
+  map<string, string> metricLabels = 13;
+  bool terminal = 14;
+}
+
+enum PbMetricType {
+  GAUGE = 0;
+  COUNTER = 1;
+}
+
+message PbClientMetric {
+  int64 value = 1;
+  PbMetricType type = 2;
 }
 
 message PbHeartbeatFromApplicationResponse {
@@ -625,6 +677,7 @@ message PbWorkerLost {
   int32 fetchPort = 4;
   int32 replicatePort = 5;
   string requestId = 6;
+  string registrationId = 7;
 }
 
 message PbWorkerLostResponse {
@@ -702,6 +755,10 @@ message PbResourceConsumption {
   int64 hdfsBytesWritten = 3;
   int64 hdfsFileCount = 4;
   map<string, PbResourceConsumption> subResourceConsumptions = 5;
+  int64 s3BytesWritten = 6;
+  int64 s3FileCount = 7;
+  int64 ossBytesWritten = 8;
+  int64 ossFileCount = 9;
 }
 
 // deprecated
@@ -998,6 +1055,7 @@ enum PbMetaRequestType {
   BatchUnRegisterShuffle = 28;
   ReviseLostShuffles = 29;
   RegisterApplicationInfo = 30;
+  BatchHeartbeat = 31;
 }
 
 message PbMetaRequest {
@@ -1019,6 +1077,7 @@ message PbMetaRequest {
   PbReportWorkerDecommission reportWorkerDecommissionRequest = 24;
   PbMetaBatchUnregisterShuffles batchUnregisterShuffleRequest = 25;
   PbRegisterApplicationInfo registerApplicationInfoRequest = 26;
+  PbBatchHeartbeatRequest batchHeartbeatRequest = 27;
   PbReviseLostShuffles reviseLostShufflesRequest = 102;
 }
 
@@ -1038,6 +1097,9 @@ message PbMetaAppHeartbeatRequest {
   PbHeartbeatInfo heartbeatInfo = 7;
   int64 applicationCount = 8;
   map<string, int64> applicationFallbackCounts = 9;
+  map<string, int64> clientGauges = 10;
+  map<string, string> clientMetricLabels = 11;
+  map<string, int64> clientCounters = 12;
 }
 
 message PbMetaWorkerExcludeRequest {
@@ -1052,12 +1114,14 @@ message PbWorkerAddress {
   int32 fetchPort = 4;
   int32 replicatePort = 5;
   int32 internalPort = 6;
+  string registrationId = 7;
 }
 
 enum PbMetaRequestStatus {
   UNKNOWN = 0;
   OK = 1;
   INTERNAL_ERROR= 2;
+  ALREADY_EXISTS = 3;
 }
 
 message PbMetaRequestResponse {

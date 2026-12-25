@@ -82,13 +82,15 @@ Usage: celeborn-cli master [-hV] [--apps=appId] [--auth-header=authHeader]
                            [--cluster=cluster_alias] [--config-level=level]
                            [--config-name=username] [--config-tenant=tenant_id]
                            [--delete-configs=c1,c2,c3...] [--host-list=h1,h2,
-                           h3...] [--hostport=host:port] [--upsert-configs=k1:
+                           h3...] [--hostport=host:port] [--logger-level=level]
+                           [--logger-name=logger_name] [--upsert-configs=k1:
                            v1,k2:v2,k3:v3...] [--worker-ids=w1,w2,w3...]
                            (--show-masters-info | --show-cluster-apps |
                            --show-cluster-apps-info | --show-cluster-shuffles |
-                           --exclude-worker | --remove-excluded-worker |
-                           --send-worker-event=IMMEDIATELY | DECOMMISSION | 
-                           DECOMMISSION_THEN_IDLE | GRACEFUL | RECOMMISSION | 
+                           --unregister-shuffles | --exclude-worker |
+                           --remove-excluded-worker |
+                           --send-worker-event=IMMEDIATELY | DECOMMISSION |
+                           DECOMMISSION_THEN_IDLE | GRACEFUL | RECOMMISSION |
                            NONE | --show-worker-event-info |
                            --show-lost-workers | --show-excluded-workers |
                            --show-manual-excluded-workers |
@@ -98,13 +100,14 @@ Usage: celeborn-cli master [-hV] [--apps=appId] [--auth-header=authHeader]
                            --show-workers-topology | --show-conf |
                            --show-dynamic-conf | --upsert-dynamic-conf |
                            --delete-dynamic-conf | --show-thread-dump |
+                           --show-loggers | --set-loglevel |
                            --show-container-info | --add-cluster-alias=alias |
                            --remove-cluster-alias=alias |
                            --remove-workers-unavailable-info |
                            --revise-lost-shuffles | --delete-apps |
                            --update-interruption-notices=workerId1=timestamp,
                            workerId2=timestamp,workerId3=timestamp)
-                           [[--shuffleIds=<shuffleIds>]]
+                           [[--shuffleIds=shuffleId[,shuffleId...]]...]
       --add-cluster-alias=alias
                              Add alias to use in the cli for the given set of
                                masters
@@ -129,6 +132,12 @@ Usage: celeborn-cli master [-hV] [--apps=appId] [--auth-header=authHeader]
       --host-list=h1,h2,h3...
                              List of hosts to pass to the command
       --hostport=host:port   The host and http port
+      --logger-level=level   The logger level to set, e.g. DEBUG, INFO, WARN,
+                               ERROR.
+      --logger-name=logger_name
+                             The logger name to query or set the level for. If
+                               not specified for --show-loggers, all configured
+                               loggers are returned.
       --remove-cluster-alias=alias
                              Remove alias to use in the cli for the given set
                                of masters
@@ -142,6 +151,7 @@ Usage: celeborn-cli master [-hV] [--apps=appId] [--auth-header=authHeader]
       --send-worker-event=IMMEDIATELY | DECOMMISSION | DECOMMISSION_THEN_IDLE |
         GRACEFUL | RECOMMISSION | NONE
                              Send an event to a worker
+      --set-loglevel         Set logger level
       --show-cluster-apps    Show cluster application's ids
       --show-cluster-apps-info
                              Show cluster application's info
@@ -156,6 +166,7 @@ Usage: celeborn-cli master [-hV] [--apps=appId] [--auth-header=authHeader]
                              Show excluded workers
       --show-lifecycle-managers
                              Show lifecycle managers
+      --show-loggers         Show logger levels
       --show-lost-workers    Show lost workers
       --show-manual-excluded-workers
                              Show manual excluded workers
@@ -168,8 +179,9 @@ Usage: celeborn-cli master [-hV] [--apps=appId] [--auth-header=authHeader]
       --show-workers         Show registered workers
       --show-workers-topology
                              Show registered workers topology
-      --shuffleIds=<shuffleIds>
+      --shuffleIds=shuffleId[,shuffleId...]
                              The shuffle ids to manipulate.
+      --unregister-shuffles  Unregister shuffles from the service
       --update-interruption-notices=workerId1=timestamp,workerId2=timestamp,
         workerId3=timestamp
                              Update interruption notices of workers.
@@ -192,17 +204,18 @@ Usage: celeborn-cli worker [-hV] [--apps=appId] [--auth-header=authHeader]
                            [--cluster=cluster_alias] [--config-level=level]
                            [--config-name=username] [--config-tenant=tenant_id]
                            [--delete-configs=c1,c2,c3...] [--host-list=h1,h2,
-                           h3...] [--hostport=host:port] [--upsert-configs=k1:
-                           v1,k2:v2,k3:v3...] [--worker-ids=w1,w2,w3...]
+                           h3...] [--hostport=host:port] [--logger-level=level]
+                           [--logger-name=logger_name] [--upsert-configs=k1:v1,
+                           k2:v2,k3:v3...] [--worker-ids=w1,w2,w3...]
                            (--show-worker-info | --show-apps-on-worker |
                            --show-shuffles-on-worker |
                            --show-partition-location-info |
                            --show-unavailable-peers | --is-shutdown |
-                           --is-decommissioning | --is-registered |
-                           --exit=exit_type | --show-conf |
-                           --show-container-info | --show-dynamic-conf |
+                           --is-decommissioning | --is-registered | --show-conf
+                           | --show-container-info | --show-dynamic-conf |
                            --upsert-dynamic-conf | --delete-dynamic-conf |
-                           --show-thread-dump)
+                           --show-thread-dump | --show-loggers | --set-loglevel
+                           | [--exit=exit_type [--exit-timeout=duration]])
       --apps=appId           The application Id list separated by comma.
       --auth-header=authHeader
                              The http `Authorization` header for
@@ -219,6 +232,10 @@ Usage: celeborn-cli worker [-hV] [--apps=appId] [--auth-header=authHeader]
                              The comma separated dynamic configs to delete.
       --delete-dynamic-conf  Delete dynamic worker conf
       --exit=exit_type       Exit the application with a specified type
+      --exit-timeout=duration
+                             Optional decommission forceExitTimeout override
+                               for --exit DECOMMISSION (e.g. 600s/30m/1h);
+                               ignored for other exit types.
   -h, --help                 Show this help message and exit.
       --host-list=h1,h2,h3...
                              List of hosts to pass to the command
@@ -226,10 +243,18 @@ Usage: celeborn-cli worker [-hV] [--apps=appId] [--auth-header=authHeader]
       --is-decommissioning   Check if the system is decommissioning
       --is-registered        Check if the system is registered
       --is-shutdown          Check if the system is shutdown
+      --logger-level=level   The logger level to set, e.g. DEBUG, INFO, WARN,
+                               ERROR.
+      --logger-name=logger_name
+                             The logger name to query or set the level for. If
+                               not specified for --show-loggers, all configured
+                               loggers are returned.
+      --set-loglevel         Set logger level
       --show-apps-on-worker  Show applications running on the worker
       --show-conf            Show worker conf
       --show-container-info  Show container info
       --show-dynamic-conf    Show dynamic worker conf
+      --show-loggers         Show logger levels
       --show-partition-location-info
                              Show partition location information
       --show-shuffles-on-worker

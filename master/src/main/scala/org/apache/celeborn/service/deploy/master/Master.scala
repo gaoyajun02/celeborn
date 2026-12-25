@@ -22,12 +22,13 @@ import java.net.BindException
 import java.util
 import java.util.{Map => JMap}
 import java.util.Collections
-import java.util.concurrent.{ExecutorService, ScheduledFuture, TimeUnit}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.{ExecutorService, ScheduledFuture, ThreadLocalRandom, TimeUnit}
+import java.util.concurrent.atomic.AtomicReference
 import java.util.function.ToLongFunction
 
 import scala.collection.JavaConverters._
 import scala.util.Random
+import scala.util.control.NonFatal
 
 import com.google.common.annotations.VisibleForTesting
 import org.apache.commons.lang3.function.FailableConsumer
@@ -41,7 +42,7 @@ import org.apache.celeborn.common.exception.CelebornException
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.{DiskInfo, WorkerInfo, WorkerStatus}
-import org.apache.celeborn.common.metrics.MetricsSystem
+import org.apache.celeborn.common.metrics.{ClientMetric, MetricsSystem, MetricType, WorkerStats}
 import org.apache.celeborn.common.metrics.source.{JVMCPUSource, JVMSource, ResourceConsumptionSource, Role, SystemMiscSource, ThreadPoolSource}
 import org.apache.celeborn.common.network.CelebornRackResolver
 import org.apache.celeborn.common.network.protocol.{TransportMessage, TransportMessagesHelper}
@@ -57,6 +58,8 @@ import org.apache.celeborn.service.deploy.master.audit.ShuffleAuditLogger
 import org.apache.celeborn.service.deploy.master.clustermeta.SingleMasterMetaManager
 import org.apache.celeborn.service.deploy.master.clustermeta.ha.{HAHelper, HAMasterMetaManager, MetaHandler}
 import org.apache.celeborn.service.deploy.master.quota.QuotaManager
+import org.apache.celeborn.service.deploy.master.scale.ScaleManager
+import org.apache.celeborn.service.deploy.master.slotsalloc.{SlotsAllocator, SlotsAssignStrategyManager}
 import org.apache.celeborn.service.deploy.master.tags.TagsManager
 
 private[celeborn] class Master(
@@ -64,6 +67,7 @@ private[celeborn] class Master(
     val masterArgs: MasterArguments)
   extends HttpService with RpcEndpoint with Logging {
 
+  @volatile private var stopping = false
   @volatile private var stopped = false
 
   override def serviceName: String = Service.MASTER
@@ -99,6 +103,18 @@ private[celeborn] class Master(
   if (conf.logCelebornConfEnabled) {
     logInfo(getConf)
   }
+
+  private var scaleManager: Option[ScaleManager] =
+    conf.get(CelebornConf.SCALE_MANAGER_CLASS_NAME).map { className =>
+      val instance = Utils.instantiateClassWithCelebornConf[AnyRef](className, conf)
+      instance match {
+        case manager: ScaleManager => manager
+        case _ =>
+          throw new IllegalArgumentException(
+            s"${CelebornConf.SCALE_MANAGER_CLASS_NAME.key} class $className must implement " +
+              classOf[ScaleManager].getName)
+      }
+    }
 
   override val rpcEnv: RpcEnv =
     if (!authEnabled) {
@@ -175,6 +191,7 @@ private[celeborn] class Master(
     } else {
       new SingleMasterMetaManager(internalRpcEnvInUse, conf, rackResolver)
     }
+  metricsSystem.registerSource(statusSystem.applicationMetricsSource())
   secretRegistry.setMetadataHandler(statusSystem)
 
   // Threads
@@ -195,6 +212,7 @@ private[celeborn] class Master(
 
   private val dfsExpireDirsTimeoutMS = conf.dfsExpireDirsTimeoutMS
   private val remoteStorageDirs = conf.remoteStorageDirs
+  private val masterClientMetricsEnabled = conf.masterClientMetricsEnabled
 
   private val quotaManager = new QuotaManager(
     statusSystem,
@@ -205,14 +223,11 @@ private[celeborn] class Master(
   private val tagsManager = new TagsManager(Option(configService))
 
   private val slotsAssignMaxWorkers = conf.masterSlotAssignMaxWorkers
+  private val splitSlotAssignMaxWorkers = conf.masterSplitSlotAssignMaxWorkers
   private val slotsAssignMinWorkers = conf.masterSlotAssignMinWorkers
   private val slotsAssignExtraSlots = conf.masterSlotAssignExtraSlots
-  private val slotsAssignLoadAwareDiskGroupNum = conf.masterSlotAssignLoadAwareDiskGroupNum
-  private val slotsAssignLoadAwareDiskGroupGradient =
-    conf.masterSlotAssignLoadAwareDiskGroupGradient
-  private val loadAwareFlushTimeWeight = conf.masterSlotAssignLoadAwareFlushTimeWeight
-  private val loadAwareFetchTimeWeight = conf.masterSlotAssignLoadAwareFetchTimeWeight
-  private val loadAwareActiveSlotsWeight = conf.masterSlotAssignLoadAwareActiveSlotsWeight
+  private val slotsAssignStrategyManager =
+    new SlotsAssignStrategyManager(conf, configService)
 
   private val estimatedPartitionSizeUpdaterInitialDelay =
     conf.estimatedPartitionSizeUpdaterInitialDelay
@@ -233,7 +248,6 @@ private[celeborn] class Master(
     estimatedPartitionSizeUpdaterInitialDelay,
     estimatedPartitionSizeForEstimationUpdateInterval,
     TimeUnit.MILLISECONDS)
-  private val slotsAssignPolicy = conf.masterSlotAssignPolicy
   private val slotsAssignInterruptionAware = conf.masterSlotAssignInterruptionAware
   private val slotsAssignInterruptionAwareThreshold =
     conf.masterSlotsAssignInterruptionAwareThreshold
@@ -246,6 +260,9 @@ private[celeborn] class Master(
   masterSource.addGauge(MasterSource.LOST_WORKER_COUNT) { () => statusSystem.lostWorkers.size }
   masterSource.addGauge(MasterSource.EXCLUDED_WORKER_COUNT) { () =>
     statusSystem.excludedWorkers.size + statusSystem.manuallyExcludedWorkers.size
+  }
+  masterSource.addGauge(MasterSource.MANUALLY_EXCLUDED_WORKER_COUNT) { () =>
+    statusSystem.manuallyExcludedWorkers.size
   }
   masterSource.addGauge(MasterSource.AVAILABLE_WORKER_COUNT) { () =>
     statusSystem.availableWorkers.size()
@@ -312,9 +329,14 @@ private[celeborn] class Master(
     masterSource.addGauge(MasterSource.RATIS_APPLY_COMPLETED_INDEX) { () =>
       getRatisApplyCompletedIndex
     }
+    masterSource.addGauge(MasterSource.RATIS_APPLY_LAG) { () =>
+      getRatisApplyLag
+    }
   }
 
-  private val threadsStarted: AtomicBoolean = new AtomicBoolean(false)
+  private val lifecycleLock = new Object
+  private var threadsStarted = false
+  private var threadsStopped = false
   rpcEnv.setupEndpoint(RpcNameConstants.MASTER_EP, this)
   // Visible for testing
   private[master] var internalRpcEndpoint: RpcEndpoint = _
@@ -334,10 +356,11 @@ private[celeborn] class Master(
   private val messagesHelper: TransportMessagesHelper = new TransportMessagesHelper()
 
   // start threads to check timeout for workers and applications
-  override def onStart(): Unit = {
-    if (!threadsStarted.compareAndSet(false, true)) {
+  override def onStart(): Unit = lifecycleLock.synchronized {
+    if (threadsStarted || threadsStopped) {
       return
     }
+    threadsStarted = true
     if (authEnabled) {
       sendApplicationMetaExecutor = ThreadUtils.newDaemonFixedThreadPool(
         sendApplicationMetaThreads,
@@ -359,6 +382,29 @@ private[celeborn] class Master(
         scheduleCheckTask(dfsExpireDirsTimeoutMS, CheckForDFSExpiredDirsTimeout)
     }
 
+    if (!stopping) {
+      scaleManager.foreach { manager =>
+        try {
+          manager.init(statusSystem)
+          if (!stopping) {
+            manager.start()
+          }
+        } catch {
+          case NonFatal(e) =>
+            logError(
+              s"Failed to start ScaleManager ${manager.getClass.getName}. Autoscaling is disabled.",
+              e)
+            stopScaleManager()
+        }
+      }
+    }
+  }
+
+  private def stopScaleManager(): Unit = {
+    scaleManager.foreach { manager =>
+      scaleManager = None
+      Utils.tryLogNonFatalError(manager.stop())
+    }
   }
 
   private def scheduleCheckTask[T](timeoutMS: Long, message: T): ScheduledFuture[_] = {
@@ -373,11 +419,18 @@ private[celeborn] class Master(
       TimeUnit.MILLISECONDS)
   }
 
-  override def onStop(): Unit = {
-    if (!threadsStarted.compareAndSet(true, false)) {
+  override def onStop(): Unit = lifecycleLock.synchronized {
+    if (threadsStopped) {
+      return
+    }
+    threadsStopped = true
+    if (!threadsStarted) {
+      stopScaleManager()
       return
     }
     logInfo("Stopping Celeborn Master.")
+
+    stopScaleManager()
 
     Option(checkForWorkerTimeoutTask).foreach(_.cancel(true))
     Option(checkForUnavailableWorkerTimeOutTask).foreach(_.cancel(true))
@@ -437,6 +490,21 @@ private[celeborn] class Master(
     }
   }
 
+  // Authentication requires a dedicated internal port. Its service traffic and local management
+  // calls remain trusted; external callers may only use the existing application operations.
+  override def authorize(origin: RpcMessageOrigin, message: Any): Unit = {
+    if (authEnabled && !origin.isLocal &&
+      !origin.receivingRpcEnv.contains(internalRpcEnvInUse)) {
+      if (!origin.receivingRpcEnv.contains(rpcEnv)) {
+        throw new SecurityException("Master RPC request has no recognized receiver origin.")
+      }
+      if (!Master.ExternalApplicationOperations.exists(_.isInstance(message))) {
+        throw new SecurityException(
+          s"External Master RPC is not authorized to handle ${message.getClass.getSimpleName}.")
+      }
+    }
+  }
+
   override def receive: PartialFunction[Any, Unit] = {
     case _: PbCheckForWorkerTimeout =>
       executeWithLeaderChecker(null, timeoutDeadWorkers())
@@ -456,7 +524,15 @@ private[celeborn] class Master(
       logDebug(s"Received worker lost $host:$rpcPort:$pushPort:$fetchPort:$replicatePort.")
       executeWithLeaderChecker(
         null,
-        handleWorkerLost(null, host, rpcPort, pushPort, fetchPort, replicatePort, requestId))
+        handleWorkerLost(
+          null,
+          host,
+          rpcPort,
+          pushPort,
+          fetchPort,
+          replicatePort,
+          pb.getRegistrationId,
+          requestId))
   }
 
   override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
@@ -477,7 +553,10 @@ private[celeborn] class Master(
           applicationFallbackCounts,
           needCheckedWorkerList,
           requestId,
-          shouldResponse) =>
+          shouldResponse,
+          clientMetrics,
+          metricLabels,
+          terminal) =>
       logDebug(s"Received heartbeat from app $appId")
       checkAuth(context, appId)
       executeWithLeaderChecker(
@@ -493,7 +572,10 @@ private[celeborn] class Master(
           applicationFallbackCounts,
           needCheckedWorkerList,
           requestId,
-          shouldResponse))
+          shouldResponse,
+          clientMetrics,
+          metricLabels,
+          terminal))
 
     case pbRegisterWorker: PbRegisterWorker =>
       val requestId = pbRegisterWorker.getRequestId
@@ -525,12 +607,18 @@ private[celeborn] class Master(
           networkLocation,
           disks,
           userResourceConsumption,
-          requestId))
+          requestId,
+          pbRegisterWorker.getRegistrationId))
 
     case requestSlots @ RequestSlots(applicationId, _, _, _, _, _, _, _, _, _, _, _, _) =>
       logTrace(s"Received RequestSlots request $requestSlots.")
       checkAuth(context, applicationId)
       executeWithLeaderChecker(context, handleRequestSlots(context, requestSlots))
+
+    case requestWorkers: PbRequestWorkers =>
+      logTrace(s"Received RequestWorkers request $requestWorkers.")
+      checkAuth(context, requestWorkers.getApplicationId)
+      executeWithLeaderChecker(context, handleRequestWorkers(context, requestWorkers))
 
     case pb: PbBatchUnregisterShuffles =>
       val applicationId = pb.getAppId
@@ -569,23 +657,27 @@ private[celeborn] class Master(
           activeShuffleKey,
           highWorkload,
           workerStatus,
-          requestId) =>
+          workerStats,
+          requestId,
+          registrationId) =>
       logDebug(s"Received heartbeat from" +
         s" worker $host:$rpcPort:$pushPort:$fetchPort:$replicatePort with $disks.")
+      val targetWorker = new WorkerInfo(host, rpcPort, pushPort, fetchPort, replicatePort)
+      val statsRef =
+        Option(statusSystem.prepareWorkerStatsUpdate(targetWorker, registrationId))
       executeWithLeaderChecker(
         context,
         handleHeartbeatFromWorker(
           context,
-          host,
-          rpcPort,
-          pushPort,
-          fetchPort,
-          replicatePort,
+          targetWorker,
+          statsRef,
           disks,
           userResourceConsumption,
           activeShuffleKey,
           highWorkload,
           workerStatus,
+          workerStats,
+          registrationId,
           requestId))
 
     case ReportWorkerUnavailable(failedWorkers: util.List[WorkerInfo], requestId: String) =>
@@ -599,6 +691,7 @@ private[celeborn] class Master(
         handleWorkerDecommission(context, workers, requestId))
 
     case pb: PbReviseLostShuffles =>
+      checkAuth(context, pb.getAppId)
       executeWithLeaderChecker(
         context,
         handleReviseLostShuffle(context, pb.getAppId, pb.getLostShufflesList, pb.getRequestId))
@@ -627,7 +720,15 @@ private[celeborn] class Master(
       logInfo(s"Received worker lost $host:$rpcPort:$pushPort:$fetchPort:$replicatePort.")
       executeWithLeaderChecker(
         context,
-        handleWorkerLost(context, host, rpcPort, pushPort, fetchPort, replicatePort, requestId))
+        handleWorkerLost(
+          context,
+          host,
+          rpcPort,
+          pushPort,
+          fetchPort,
+          replicatePort,
+          pb.getRegistrationId,
+          requestId))
 
     case CheckQuota(userIdentifier) =>
       executeWithLeaderChecker(context, handleCheckQuota(userIdentifier, context))
@@ -647,7 +748,10 @@ private[celeborn] class Master(
           context))
 
     case pb: PbApplicationMetaRequest =>
-      // This request is from a worker
+      // Workers fetch application meta over the internal channel, where no client id
+      // is set. Identifier validation still applies; the identity check also rejects
+      // an external application that asks for another application's secret.
+      checkAuth(context, pb.getAppId)
       executeWithLeaderChecker(context, handleRequestForApplicationMeta(context, pb))
 
     case pb: PbRemoveWorkersUnavailableInfo =>
@@ -676,7 +780,8 @@ private[celeborn] class Master(
           worker.pushPort,
           worker.fetchPort,
           worker.replicatePort,
-          MasterClient.genRequestId()))
+          MasterClient.genRequestId(),
+          worker.registrationId))
       }
     }
   }
@@ -713,42 +818,51 @@ private[celeborn] class Master(
     }
   }
 
+  private def registrationIdForLog(id: String): String =
+    if (id.isEmpty) "<empty>" else id
+
   private def handleHeartbeatFromWorker(
       context: RpcCallContext,
-      host: String,
-      rpcPort: Int,
-      pushPort: Int,
-      fetchPort: Int,
-      replicatePort: Int,
+      targetWorker: WorkerInfo,
+      statsRef: Option[AtomicReference[WorkerStats]],
       disks: Seq[DiskInfo],
       userResourceConsumption: util.Map[UserIdentifier, ResourceConsumption],
       activeShuffleKeys: util.Set[String],
       highWorkload: Boolean,
       workerStatus: WorkerStatus,
+      workerStats: Option[WorkerStats],
+      registrationId: String,
       requestId: String): Unit = {
-    val targetWorker = new WorkerInfo(host, rpcPort, pushPort, fetchPort, replicatePort)
-    val registered = statusSystem.workersMap.containsKey(targetWorker.toUniqueId)
-    if (!registered) {
-      logWarning(s"Received heartbeat from unknown worker " +
-        s"$host:$rpcPort:$pushPort:$fetchPort:$replicatePort.")
+    val registration = Option(statusSystem.workersMap.get(targetWorker.toUniqueId))
+      .filter(_.registrationId == registrationId)
+    if (registration.isEmpty) {
+      logWarning(
+        s"Ignoring heartbeat for unknown registration ${registrationIdForLog(registrationId)} " +
+          s"of worker ${targetWorker.toUniqueId}.")
     } else {
       statusSystem.handleWorkerHeartbeat(
-        host,
-        rpcPort,
-        pushPort,
-        fetchPort,
-        replicatePort,
+        targetWorker.host,
+        targetWorker.rpcPort,
+        targetWorker.pushPort,
+        targetWorker.fetchPort,
+        targetWorker.replicatePort,
         disks.map { disk => disk.mountPoint -> disk }.toMap.asJava,
         userResourceConsumption,
         System.currentTimeMillis(),
         highWorkload,
         workerStatus,
+        registrationId,
         requestId)
+      // Later admissions, membership changes and leadership changes detach this reference.
+      statsRef.foreach(_.set(workerStats.orNull))
     }
 
     val expiredShuffleKeys = new util.HashSet[String]
-    activeShuffleKeys.asScala.foreach { shuffleKey =>
-      val (appId, shuffleId) = Utils.splitShuffleKey(shuffleKey)
+    // Older workers use these keys to build deletion paths without validating the application ID.
+    for {
+      shuffleKey <- activeShuffleKeys.asScala
+      (appId, shuffleId) <- Utils.parseShuffleKeyForCleanup(shuffleKey)
+    } {
       val shuffleIds = statusSystem.registeredAppAndShuffles.get(appId)
       if (shuffleIds == null || !shuffleIds.contains(shuffleId)) {
         expiredShuffleKeys.add(shuffleKey)
@@ -759,17 +873,16 @@ private[celeborn] class Master(
       "EXPIRE",
       Seq(s"worker=${targetWorker.toUniqueId}"))
 
-    val workerEventInfo = statusSystem.workerEventInfos.get(targetWorker)
-    if (workerEventInfo == null) {
-      context.reply(HeartbeatFromWorkerResponse(
+    val response = statusSystem.workersMap.synchronized {
+      val current = registration.exists(_ eq statusSystem.workersMap.get(targetWorker.toUniqueId))
+      val event = if (current) Option(statusSystem.workerEventInfos.get(targetWorker)) else None
+      HeartbeatFromWorkerResponse(
         expiredShuffleKeys,
-        registered))
-    } else {
-      context.reply(HeartbeatFromWorkerResponse(
-        expiredShuffleKeys,
-        registered,
-        workerEventInfo.getEventType))
+        current,
+        event.map(_.getEventType).getOrElse(WorkerEventType.None),
+        registrationId)
     }
+    context.reply(response)
   }
 
   private def handleReviseLostShuffle(
@@ -812,6 +925,7 @@ private[celeborn] class Master(
       pushPort: Int,
       fetchPort: Int,
       replicatePort: Int,
+      registrationId: String,
       requestId: String): Unit = {
     val targetWorker = new WorkerInfo(
       host,
@@ -826,8 +940,20 @@ private[celeborn] class Master(
     if (worker == null) {
       logWarning(s"Unknown worker $host:$rpcPort:$pushPort:$fetchPort:$replicatePort" +
         s" for WorkerLost handler!")
+    } else if (worker.registrationId == registrationId) {
+      statusSystem.handleWorkerLost(
+        host,
+        rpcPort,
+        pushPort,
+        fetchPort,
+        replicatePort,
+        registrationId,
+        requestId)
     } else {
-      statusSystem.handleWorkerLost(host, rpcPort, pushPort, fetchPort, replicatePort, requestId)
+      logWarning(
+        s"Ignoring WorkerLost for worker ${targetWorker.toUniqueId} " +
+          s"(incoming registrationId=${registrationIdForLog(registrationId)}, " +
+          s"current registrationId=${registrationIdForLog(worker.registrationId)}).")
     }
     if (context != null) {
       context.reply(WorkerLostResponse(true))
@@ -845,7 +971,8 @@ private[celeborn] class Master(
       networkLocation: String,
       disks: util.Map[String, DiskInfo],
       userResourceConsumption: util.Map[UserIdentifier, ResourceConsumption],
-      requestId: String): Unit = {
+      requestId: String,
+      registrationId: String): Unit = {
     val workerToRegister =
       new WorkerInfo(
         host,
@@ -867,52 +994,37 @@ private[celeborn] class Master(
       return
     }
 
-    if (statusSystem.workersMap.containsKey(workerToRegister.toUniqueId)) {
-      logWarning(s"Receive RegisterWorker while worker" +
-        s" ${workerToRegister.toString()} already exists, re-register.")
-      statusSystem.handleRegisterWorker(
-        host,
-        rpcPort,
-        pushPort,
-        fetchPort,
-        replicatePort,
-        internalPort,
-        networkLocation,
-        disks,
-        userResourceConsumption,
-        requestId)
-      context.reply(RegisterWorkerResponse(true, "Worker in snapshot, re-register."))
-    } else if (statusSystem.workerLostEvents.contains(workerToRegister)) {
-      logWarning(s"Receive RegisterWorker while worker $workerToRegister " +
-        s"in workerLostEvents.")
-      statusSystem.workerLostEvents.remove(workerToRegister)
-      statusSystem.handleRegisterWorker(
-        host,
-        rpcPort,
-        pushPort,
-        fetchPort,
-        replicatePort,
-        internalPort,
-        networkLocation,
-        disks,
-        userResourceConsumption,
-        requestId)
-      context.reply(RegisterWorkerResponse(true, "Worker in workerLostEvents, re-register."))
-    } else {
-      statusSystem.handleRegisterWorker(
-        host,
-        rpcPort,
-        pushPort,
-        fetchPort,
-        replicatePort,
-        internalPort,
-        networkLocation,
-        disks,
-        userResourceConsumption,
-        requestId)
-      logInfo(s"Registered worker $workerToRegister.")
+    val previous = Option(statusSystem.workersMap.get(workerToRegister.toUniqueId))
+    if (registrationId.nonEmpty && previous.exists(_.registrationId == registrationId)) {
       context.reply(RegisterWorkerResponse(true, ""))
+      return
     }
+
+    val message =
+      if (previous.isDefined) {
+        logWarning(
+          s"Receive RegisterWorker while worker $workerToRegister already exists, re-register.")
+        "Worker in snapshot, re-register."
+      } else if (statusSystem.workerLostEvents.remove(workerToRegister)) {
+        logWarning(s"Receive RegisterWorker while worker $workerToRegister in workerLostEvents.")
+        "Worker in workerLostEvents, re-register."
+      } else {
+        ""
+      }
+    statusSystem.handleRegisterWorker(
+      host,
+      rpcPort,
+      pushPort,
+      fetchPort,
+      replicatePort,
+      internalPort,
+      networkLocation,
+      disks,
+      userResourceConsumption,
+      registrationId,
+      requestId)
+    logInfo(s"Registered worker $workerToRegister.")
+    context.reply(RegisterWorkerResponse(true, message))
   }
 
   @VisibleForTesting
@@ -953,50 +1065,24 @@ private[celeborn] class Master(
       return
     }
 
-    val numWorkers = Math.min(
-      Math.max(
-        if (requestSlots.shouldReplicate) 2 else 1,
-        if (requestSlots.maxWorkers <= 0) slotsAssignMaxWorkers
-        else Math.min(slotsAssignMaxWorkers, requestSlots.maxWorkers)),
-      numAvailableWorkers)
-    val startIndex = Random.nextInt(numAvailableWorkers)
-    val selectedWorkers = new util.ArrayList[WorkerInfo](numWorkers)
-    selectedWorkers.addAll(availableWorkers.subList(
-      startIndex,
-      Math.min(numAvailableWorkers, startIndex + numWorkers)))
-    if (startIndex + numWorkers > numAvailableWorkers) {
-      selectedWorkers.addAll(availableWorkers.subList(
-        0,
-        startIndex + numWorkers - numAvailableWorkers))
-    }
+    val selectedWorkers = selectWorkers(
+      availableWorkers,
+      requestSlots.maxWorkers,
+      slotsAssignMaxWorkers,
+      requestSlots.shouldReplicate)
     // offer slots
     val slots =
       masterSource.sample(MasterSource.OFFER_SLOTS_TIME, s"offerSlots-${Random.nextInt()}") {
         statusSystem.workersMap.synchronized {
-          if (slotsAssignPolicy == SlotsAssignPolicy.LOADAWARE) {
-            SlotsAllocator.offerSlotsLoadAware(
-              selectedWorkers,
-              requestSlots.partitionIdList,
-              requestSlots.shouldReplicate,
-              requestSlots.shouldRackAware,
-              slotsAssignLoadAwareDiskGroupNum,
-              slotsAssignLoadAwareDiskGroupGradient,
-              loadAwareFlushTimeWeight,
-              loadAwareFetchTimeWeight,
-              loadAwareActiveSlotsWeight,
-              requestSlots.availableStorageTypes,
-              slotsAssignInterruptionAware,
-              slotsAssignInterruptionAwareThreshold)
-          } else {
-            SlotsAllocator.offerSlotsRoundRobin(
-              selectedWorkers,
-              requestSlots.partitionIdList,
-              requestSlots.shouldReplicate,
-              requestSlots.shouldRackAware,
-              requestSlots.availableStorageTypes,
-              slotsAssignInterruptionAware,
-              slotsAssignInterruptionAwareThreshold)
-          }
+          SlotsAllocator.offerSlots(
+            selectedWorkers,
+            requestSlots.partitionIdList,
+            requestSlots.shouldReplicate,
+            requestSlots.shouldRackAware,
+            requestSlots.availableStorageTypes,
+            slotsAssignInterruptionAware,
+            slotsAssignInterruptionAwareThreshold,
+            slotsAssignStrategyManager.getStrategy)
         }
       }
 
@@ -1058,7 +1144,7 @@ private[celeborn] class Master(
         s"extraSlots=$offerSlotsExtraSize"))
 
     if (authEnabled) {
-      pushApplicationMetaToWorkers(requestSlots, slots)
+      pushApplicationMetaToWorkers(requestSlots.applicationId, slots.keySet())
     }
     context.reply(RequestSlotsResponse(
       StatusCode.SUCCESS,
@@ -1066,26 +1152,111 @@ private[celeborn] class Master(
       requestSlots.packed))
   }
 
+  private def selectWorkers(
+      candidates: util.List[WorkerInfo],
+      numSelectMax: Int,
+      numAssignMax: Int,
+      shouldReplicate: Boolean): util.List[WorkerInfo] = {
+    val numCandidates = candidates.size()
+    if (numCandidates == 0) {
+      return Collections.emptyList()
+    }
+
+    val numWorkers = Math.min(
+      Math.max(
+        if (shouldReplicate) 2 else 1,
+        if (numSelectMax <= 0) numAssignMax
+        else Math.min(numAssignMax, numSelectMax)),
+      numCandidates)
+    val startIndex = ThreadLocalRandom.current().nextInt(numCandidates)
+    val selectedWorkers = new util.ArrayList[WorkerInfo](numWorkers)
+    selectedWorkers.addAll(candidates.subList(
+      startIndex,
+      Math.min(numCandidates, startIndex + numWorkers)))
+    if (startIndex + numWorkers > numCandidates) {
+      selectedWorkers.addAll(candidates.subList(
+        0,
+        startIndex + numWorkers - numCandidates))
+    }
+    selectedWorkers
+  }
+
+  def handleRequestWorkers(context: RpcCallContext, requestWorkers: PbRequestWorkers): Unit = {
+
+    val excludedWorkerSet =
+      requestWorkers.getExcludedWorkerSetList.asScala
+        .map(PbSerDeUtils.fromPbWorkerInfo)
+        .toSet
+    var availableWorkers = workersAvailable(excludedWorkerSet)
+    if (conf.tagsEnabled) {
+      availableWorkers = tagsManager.getTaggedWorkers(
+        PbSerDeUtils.fromPbUserIdentifier(requestWorkers.getUserIdentifier),
+        requestWorkers.getTagsExpr,
+        availableWorkers)
+    }
+    if (availableWorkers.isEmpty) {
+      logWarning(
+        s"Offer workers for ${requestWorkers.getApplicationId} failed due to no available workers.")
+      context.reply(PbRequestWorkersResponse.newBuilder()
+        .setStatus(StatusCode.WORKER_EXCLUDED.getValue)
+        .build())
+      return
+    }
+
+    val candidates = new util.ArrayList[WorkerInfo]()
+    availableWorkers.asScala
+      .filter { worker =>
+        !StorageInfo.localDiskAvailable(requestWorkers.getAvailableStorageTypes) ||
+        worker.haveDisk
+      }
+      .foreach(candidates.add)
+    val selectedWorkers = selectWorkers(
+      candidates,
+      requestWorkers.getMaxWorkers,
+      splitSlotAssignMaxWorkers,
+      requestWorkers.getShouldReplicate)
+    if (selectedWorkers.isEmpty) {
+      logWarning(
+        s"Offer workers for ${requestWorkers.getApplicationId} failed due to no eligible workers.")
+      context.reply(PbRequestWorkersResponse.newBuilder()
+        .setStatus(StatusCode.SLOT_NOT_AVAILABLE.getValue)
+        .build())
+      return
+    }
+
+    if (authEnabled) {
+      pushApplicationMetaToWorkers(requestWorkers.getApplicationId, selectedWorkers)
+    }
+    context.reply(PbRequestWorkersResponse.newBuilder()
+      .setStatus(StatusCode.SUCCESS.getValue)
+      .addAllWorkers(
+        selectedWorkers.asScala.map { worker =>
+          PbSerDeUtils.toPbWorkerInfo(worker, true, true).toBuilder
+            .setNetworkLocation(worker.networkLocation)
+            .build()
+        }.asJava)
+      .build())
+  }
+
   def pushApplicationMetaToWorkers(
-      requestSlots: RequestSlots,
-      slots: util.Map[WorkerInfo, (util.List[PartitionLocation], util.List[PartitionLocation])])
-      : Unit = {
+      applicationId: String,
+      workers: util.Collection[WorkerInfo]): Unit = {
     // Pass application registration information to the workers
     val pbApplicationMeta = PbApplicationMeta.newBuilder()
-      .setAppId(requestSlots.applicationId)
-      .setSecret(secretRegistry.getSecretKey(requestSlots.applicationId))
+      .setAppId(applicationId)
+      .setSecret(secretRegistry.getSecretKey(applicationId))
       .build()
     val transportMessage =
       new TransportMessage(MessageType.APPLICATION_META, pbApplicationMeta.toByteArray)
     val workerSet = workersAssignedToApp.computeIfAbsent(
-      requestSlots.applicationId,
+      applicationId,
       new util.function.Function[String, util.Set[WorkerInfo]] {
         override def apply(key: String): util.Set[WorkerInfo] =
           util.Collections.newSetFromMap(JavaUtils.newConcurrentHashMap[
             WorkerInfo,
             java.lang.Boolean]())
       })
-    slots.keySet().asScala.foreach { worker =>
+    workers.asScala.foreach { worker =>
       // The app meta info is send to a Worker only if it wasn't previously sent.
       if (workerSet.add(worker)) {
         sendApplicationMetaExecutor.submit(new Runnable {
@@ -1146,13 +1317,22 @@ private[celeborn] class Master(
   }
 
   def handleApplicationLost(context: RpcCallContext, appId: String, requestId: String): Unit = {
+    val validStorageId =
+      try {
+        Utils.validateApplicationId(appId)
+        true
+      } catch {
+        case e: IllegalArgumentException if context == null =>
+          logWarning("Retiring an application with an invalid recovered storage identifier.", e)
+          false
+      }
     nonEagerHandler.submit(new Runnable {
       override def run(): Unit = {
         workersAssignedToApp.remove(appId)
         statusSystem.handleAppLost(appId, requestId)
         quotaManager.handleAppLost(appId)
         logInfo(s"Removed application $appId")
-        if (remoteStorageDirs.isDefined) {
+        if (validStorageId && remoteStorageDirs.isDefined) {
           checkAndCleanExpiredAppDirsOnDFS(appId)
         }
         if (context != null) {
@@ -1163,6 +1343,9 @@ private[celeborn] class Master(
   }
 
   private def checkAndCleanExpiredAppDirsOnDFS(expiredDir: String = ""): Unit = {
+    if (expiredDir.nonEmpty) {
+      Utils.validateApplicationId(expiredDir)
+    }
     if (hadoopFs == null) {
       try {
         hadoopFs = CelebornHadoopUtils.getHadoopFS(conf)
@@ -1228,8 +1411,43 @@ private[celeborn] class Master(
       applicationFallbackCounts: util.Map[String, java.lang.Long],
       needCheckedWorkerList: util.List[WorkerInfo],
       requestId: String,
-      shouldResponse: Boolean): Unit = {
-    statusSystem.handleAppHeartbeat(
+      shouldResponse: Boolean,
+      clientMetrics: util.Map[String, ClientMetric],
+      metricLabels: util.Map[String, String],
+      terminal: Boolean): Unit = {
+    val (clientGauges, clientCounters, clientMetricLabels) =
+      if (masterClientMetricsEnabled && !metricLabels.isEmpty) {
+        val gauges = new util.HashMap[String, java.lang.Long]()
+        val counters = new util.HashMap[String, java.lang.Long]()
+        clientMetrics.asScala.foreach { case (name, metric) =>
+          metric.metricType match {
+            case MetricType.Gauge => gauges.put(name, metric.value)
+            case MetricType.Counter => counters.put(name, metric.value)
+          }
+        }
+        (gauges, counters, metricLabels)
+      } else {
+        (
+          Collections.emptyMap[String, java.lang.Long](),
+          Collections.emptyMap[String, java.lang.Long](),
+          Collections.emptyMap[String, String]())
+      }
+    val applyHeartbeat: (
+        String,
+        Long,
+        Long,
+        Long,
+        Long,
+        util.Map[String, java.lang.Long],
+        util.Map[String, java.lang.Long],
+        Long,
+        util.Map[String, java.lang.Long],
+        util.Map[String, java.lang.Long],
+        util.Map[String, String],
+        String) => Unit =
+      if (terminal) statusSystem.handleTerminalAppHeartbeat _
+      else statusSystem.handleAppHeartbeat _
+    applyHeartbeat(
       appId,
       totalWritten,
       fileCount,
@@ -1238,7 +1456,11 @@ private[celeborn] class Master(
       shuffleFallbackCounts,
       applicationFallbackCounts,
       System.currentTimeMillis(),
+      clientGauges,
+      clientCounters,
+      clientMetricLabels,
       requestId)
+
     gaugeShuffleFallbackCounts()
     val unknownWorkers = needCheckedWorkerList.asScala.filterNot(w =>
       statusSystem.workersMap.containsKey(w.toUniqueId)).asJava
@@ -1457,6 +1679,22 @@ private[celeborn] class Master(
     sb.toString()
   }
 
+  def unregisterShuffles(
+      applicationId: String,
+      shuffleIds: util.List[Integer]): HandleResponse = {
+    val shuffleKeys =
+      shuffleIds.asScala.map(Utils.makeShuffleKey(applicationId, _)).mkString(", ")
+    val response = self.askSync[PbBatchUnregisterShuffleResponse](
+      BatchUnregisterShuffles(applicationId, shuffleIds, MasterClient.genRequestId()))
+    val status = StatusCode.fromValue(response.getStatus)
+    val success = status == StatusCode.SUCCESS
+    if (success) {
+      (success, s"Unregistered shuffles $shuffleKeys.")
+    } else {
+      (success, s"Failed to unregister shuffles $shuffleKeys: $status.")
+    }
+  }
+
   override def exclude(
       addWorkers: Seq[WorkerInfo],
       removeWorkers: Seq[WorkerInfo]): HandleResponse = {
@@ -1557,6 +1795,23 @@ private[celeborn] class Master(
     }
   }
 
+  private def getRatisApplyLag: Long = {
+    val ratisServer = statusSystem.asInstanceOf[HAMasterMetaManager].getRatisServer
+    if (ratisServer != null) {
+      try {
+        val committed = ratisServer.getLastCommittedIndex
+        val applied = ratisServer.getMasterStateMachine.getLastFullyAppliedIndex
+        math.max(0L, committed - applied)
+      } catch {
+        case e: Exception =>
+          logDebug("Failed to get Ratis commit index.", e)
+          0L
+      }
+    } else {
+      0L
+    }
+  }
+
   override def getWorkerEventInfo(): String = {
     val sb = new StringBuilder
     sb.append("======================= Workers Event in Master ========================\n")
@@ -1594,12 +1849,22 @@ private[celeborn] class Master(
 
   override def stop(exitKind: Int): Unit = synchronized {
     if (!stopped) {
+      stopping = true
       logInfo("Stopping Master")
       // Transfer Raft leadership before shutting down so other masters can
       // immediately take over without waiting for heartbeat timeout.
       val transferLeadership = conf.haMasterGracefulShutdownEnabled
       statusSystem match {
         case ha: HAMasterMetaManager =>
+          val heartbeatAggregator = ha.getHeartbeatAggregator
+          if (heartbeatAggregator != null) {
+            try {
+              heartbeatAggregator.stop()
+            } catch {
+              case e: Exception =>
+                logError("Failed to stop heartbeat aggregator during Master shutdown.", e)
+            }
+          }
           val ratisServer = ha.getRatisServer
           if (ratisServer != null) {
             try {
@@ -1623,6 +1888,20 @@ private[celeborn] class Master(
 }
 
 private[deploy] object Master extends Logging {
+  // Keep this allowlist in sync when adding application messages to the external Master RPC endpoint.
+  private val ExternalApplicationOperations: Set[Class[_]] = Set(
+    classOf[RegisterApplicationInfo],
+    classOf[HeartbeatFromApplication],
+    classOf[RequestSlots],
+    classOf[PbRequestWorkers],
+    classOf[PbBatchUnregisterShuffles],
+    classOf[PbUnregisterShuffle],
+    classOf[ApplicationLost],
+    classOf[PbReviseLostShuffles],
+    classOf[CheckQuota],
+    classOf[PbCheckWorkersAvailable],
+    classOf[PbApplicationMetaRequest])
+
   def main(args: Array[String]): Unit = {
     SignalUtils.registerLogger(log)
     val conf = new CelebornConf()
